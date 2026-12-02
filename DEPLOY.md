@@ -19,7 +19,50 @@ than redirecting to the bank. Many smaller banks and credit unions fall here.
 ## Image
 
 ```bash
-docker pull rickyv33/plaid-importer:latest
+docker pull ghcr.io/sepffuzzball/plaid-importer-actual-budget:feat-actual-api-key
+```
+
+This fork publishes its image to GitHub Container Registry at
+`ghcr.io/sepffuzzball/plaid-importer-actual-budget`. The `Container` workflow
+(`.github/workflows/container.yml`) builds, smoke-tests, and pushes it on every
+push to `main` or `feat/**`, on `v*` tags, and is also triggered by pull
+requests (build + test only, no publish).
+
+### Image tags
+
+| Tag                  | When it exists                                                                     |
+|----------------------|------------------------------------------------------------------------------------|
+| `feat-actual-api-key`| Branch tag for the current `feat/actual-api-key` work. Slashes in branch names become dashes (`feat/foo` → `feat-foo`). |
+| `sha-<7char>`        | Immutable tag for a specific commit — preferred for reproducibly pinning a release. |
+| `latest`             | Only on `main` / stable; never published from a feature branch.                     |
+| `3.1.0`, `3.1`       | Semver tags from `v*` tag pushes (e.g. a `v3.1.0` tag yields `3.1.0` and `3.1`).     |
+
+The immutable `sha-<7char>` tag is the safest thing to pin. `latest` is only
+guaranteed to move on `main` / stable releases, never from a feature branch.
+
+> **First-publish caveat:** a brand-new GHCR package is created **private** by
+> default. Until the owner makes it public (or you configure a Kubernetes / host
+> `imagePullSecret` for `ghcr.io`), a bare `docker pull` may fail with a
+> registry auth error. Don't assume anonymous pull works out of the box for a
+> freshly created package.
+
+The app's runtime contract is unchanged from the upstream image: it serves on
+container port `8080`, stores data under `/app/data`, and reads all
+configuration (including the `APP_USER` / `APP_PASSWORD` / `SESSION_SECRET` /
+`TOKEN_ENCRYPTION_KEY` / `PLAID_*` / `ACTUAL_*` secrets) from environment
+variables. No extra runtime env vars or volume mounts are needed beyond what the
+Run section below already documents. The image is versioned identically (via
+the repo-root `VERSION` file → `ARG VERSION` → `APP_VERSION`), so version
+reporting is unchanged.
+
+### Building the image
+
+```bash
+# Build locally (linux/amd64) and load into the local Docker engine.
+docker buildx build --platform linux/amd64 -t plaid-importer:local --load .
+
+# Run the CI smoke build only (no push):
+#   checkout, setup-buildx, build with load:true, run, wait for /healthz.
 ```
 
 ### Version reporting
@@ -49,7 +92,7 @@ docker run -d --name plaid-importer \
   -v "$PWD/data:/app/data" \
   --env-file .env \
   --restart unless-stopped \
-  rickyv33/plaid-importer:latest
+  ghcr.io/sepffuzzball/plaid-importer-actual-budget:feat-actual-api-key
 ```
 
 - `/app/data` holds the SQLite DB and the Actual cache; keep it on a persistent
@@ -66,7 +109,7 @@ docker run -d --name plaid-importer \
 | Field                         | Value                                                                       |
 |-------------------------------|-----------------------------------------------------------------------------|
 | Name                          | `plaid-importer`                                                            |
-| Repository                    | `rickyv33/plaid-importer:latest`                                            |
+| Repository                    | `ghcr.io/sepffuzzball/plaid-importer-actual-budget:feat-actual-api-key`     |
 | Network Type                  | `bridge` (or `br0` with a dedicated IP)                                     |
 | Port                          | host `8080` → container `8080`                                              |
 | Path                          | host `/mnt/user/appdata/plaid-importer` → container `/app/data`             |

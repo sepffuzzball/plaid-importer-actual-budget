@@ -1,0 +1,165 @@
+name: Container
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Run tests
+        run: npm test
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+
+  smoke:
+    name: Container smoke test
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Read version from VERSION file
+        id: version
+        run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+      - name: Build smoke image (linux/amd64)
+        # docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: plaid-importer:ci-smoke
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+      - name: Run smoke container
+        run: |
+          docker run -d \
+            --name plaid-importer-ci-smoke \
+            -p 127.0.0.1:8080:8080 \
+            -e NODE_ENV=production \
+            -e APP_URL=http://127.0.0.1:8080 \
+            -e APP_USER=ci-admin \
+            -e APP_PASSWORD=dummy-ci-password \
+            -e SESSION_SECRET="$(openssl rand -hex 32)" \
+            -e PLAID_CLIENT_ID=ci-placeholder \
+            -e PLAID_SECRET=ci-placeholder \
+            -e PLAID_ENV=sandbox \
+            -e TOKEN_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
+            plaid-importer:ci-smoke
+      - name: Wait for /healthz
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              echo "GET /healthz returned 200 - server started"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Timed out after 120s waiting for GET /healthz"
+          docker ps -a --filter name=plaid-importer-ci-smoke
+          exit 1
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs plaid-importer-ci-smoke
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f plaid-importer-ci-smoke || true
+
+  publish:
+    name: Publish image
+    # Only publish on push/tag/dispatch, not on pull_request builds.
+    if: github.event_name != 'pull_request'
+    needs: [test, smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Read version from VERSION file
+        id: version
+        run: echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+      # docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
+      # docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Log in to GitHub Container Registry
+        # docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare image reference (lowercase)
+        id: image
+        run: |
+          repo_lower="$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${repo_lower}" >> "$GITHUB_OUTPUT"
+      - name: Docker metadata
+        # docker/metadata-action@v5
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051
+        with:
+          images: ${{ steps.image.outputs.image }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: Build and push image
+        # docker/build-push-action@v6
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=${{ github.workflow }}
+          cache-to: type=gha,scope=${{ github.workflow }},mode=max
+      - name: Report published digest
+        run: |
+          echo "Published digest: ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tags:" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
