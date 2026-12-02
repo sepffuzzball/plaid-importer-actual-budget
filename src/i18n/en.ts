@@ -169,6 +169,15 @@ export const en: Record<string, string> = {
   "profile.errServerPw": "Server password is required.",
   "profile.errServerUrl": "Server URL is invalid or not allowed.",
   "profile.errDuplicate": "You already have a profile for this server and budget.",
+  "profile.authMethod": "Authentication method",
+  "profile.passwordAuth": "Server password",
+  "profile.apiKeyAuth": "API key",
+  "profile.apiKey": "Server API key",
+  "profile.apiKeyHelp": "Create it in Actual: Settings > General > Security > API keys, and scope it to this budget. End-to-end encryption stays a separate setting.",
+  "profile.errServerApiKey": "Server API key is required.",
+  "profile.errAuthMethodChange": "Enter the password or API key that matches the selected authentication method.",
+  "profile.manualSyncIdHelp": "The Sync ID is the budget's identifier in Actual. Secrets never leave the server.",
+  "profile.apiKeyDefault": "Leave blank to use the server API key from configuration.",
 
   // schedules
   "schedules.title": "Schedules",

@@ -168,7 +168,109 @@ test("processRemovals: failed deleteTransaction inserts a sync_orphan_deletes ro
   assert.equal(newest!.payee_name, "Acme");
   assert.equal(newest!.amount_cents, -4200);
   assert.equal(newest!.date, "2026-05-15");
-  assert.match(newest!.error_reason, /^delete_failed: boom/);
+  assert.equal(newest!.error_reason, "delete_failed");
+});
+
+test("processRemovals: a credential-bearing Actual error never reaches the orphan reason", async () => {
+  const runId = syncRuns.start({ triggeredBy: "manual", scope: "all", ownerUserId });
+
+  const SENTINEL = "ACTUAL_API_KEY_abc123";
+  const fakeApi = {
+    deleteTransaction: async () => {
+      throw new Error(`Authentication failed for ${SENTINEL}`);
+    },
+    updateTransaction: async () => {
+      throw new Error("should not be called");
+    },
+  };
+
+  const importedIdMap = new Map([
+    ["P-sentinel", { id: "actual-1", payee: "Acme", amount: -100, date: "2026-05-17" }],
+  ]);
+
+  const before = syncOrphanDeletes.countUnacknowledged();
+
+  await processRemovals(
+    fakeApi as never,
+    runId,
+    "actual-acct-sentinel",
+    [
+      {
+        plaidTransactionId: "P-sentinel",
+        plaidAccountId: "plaid-acct-sentinel",
+        actualAccountId: "actual-acct-sentinel",
+        plaidItemId: "item-sentinel",
+      },
+    ],
+    importedIdMap,
+    silentLog,
+  );
+
+  syncRuns.finish({ id: runId, status: "failure", totalImported: 0 });
+
+  assert.equal(syncOrphanDeletes.countUnacknowledged(), before + 1, "orphan row inserted for a failed delete");
+
+  const orphans = syncOrphanDeletes.listUnacknowledged();
+  const row = orphans.find((o) => o.plaid_transaction_id === "P-sentinel");
+  assert.ok(row, "orphan row present");
+  assert.equal(row!.error_reason, "delete_failed");
+  assert.ok(!row!.error_reason.includes(SENTINEL), "credential not echoed into error_reason");
+});
+
+test("processPromotions: a credential-bearing Actual error never reaches the log", async () => {
+  const runId = syncRuns.start({ triggeredBy: "manual", scope: "all", ownerUserId });
+
+  const SENTINEL = "ACTUAL_API_KEY_abc123";
+  const warns: Array<{ obj: object; msg?: string }> = [];
+  const log = {
+    warn: (obj: object, msg?: string) => warns.push({ obj, msg }),
+    info: () => {},
+  };
+
+  const fakeApi = {
+    deleteTransaction: async () => {
+      throw new Error("should not be called");
+    },
+    updateTransaction: async () => {
+      throw new Error(`schema rejected token ${SENTINEL}`);
+    },
+  };
+
+  const importedIdMap = new Map([
+    ["pend_sentinel", { id: "actual-sentinel", payee: null, amount: -100, date: "2026-05-18" }],
+  ]);
+
+  const promotion = {
+    plaidPostedTransactionId: "post_sentinel",
+    plaidPendingTransactionId: "pend_sentinel",
+    plaidAccountId: "plaid-acct-D",
+    actualAccountId: "actual-acct-D",
+    plaidItemId: "item-D",
+    amount: -100,
+    date: "2026-05-18",
+    importedPayee: "X",
+  };
+
+  const result = await processPromotions(
+    fakeApi as never,
+    runId,
+    "actual-acct-D",
+    [promotion],
+    importedIdMap,
+    log,
+  );
+
+  syncRuns.finish({ id: runId, status: "success", totalImported: 0 });
+
+  assert.equal(result.updated.length, 0);
+  assert.equal(result.fellThrough.length, 1);
+  const warn = warns.find((w) => (w.obj as Record<string, unknown>).outcome === "update_failed");
+  assert.ok(warn, "an update_failed warn was logged");
+  assert.equal((warn!.obj as Record<string, unknown>).error, "update_failed");
+  assert.ok(
+    !JSON.stringify(warn!.obj).includes(SENTINEL),
+    "credential not echoed into the log fields",
+  );
 });
 
 test("processRemovals: successful delete inserts no orphan", async () => {

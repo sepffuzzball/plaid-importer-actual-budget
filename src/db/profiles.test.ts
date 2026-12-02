@@ -4,6 +4,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import Database from "better-sqlite3";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "plaid-importer-profiles-test-"));
 
@@ -20,7 +23,7 @@ process.env.DATABASE_PATH = path.join(tmpDir, "test.db");
 process.env.ACTUAL_CACHE_DIR = path.join(tmpDir, "actual-cache");
 
 const { runMigrations } = await import("./migrate.js");
-const { encrypt } = await import("../crypto/tokens.js");
+const { encrypt, decrypt } = await import("../crypto/tokens.js");
 const {
   users,
   plaidItems,
@@ -111,4 +114,96 @@ test("findByOwnerServerBudget: detects same-owner duplicate budget, allows disti
 
   const other = users.create({ username: "other", passwordHash: "x", role: "member" });
   assert.equal(profiles.findByOwnerServerBudget(other, def.server_url, def.budget_id), undefined);
+});
+
+test("profiles.create: defaults auth_method to 'password' for legacy callers", () => {
+  const id = profiles.create({
+    ownerUserId: adminId,
+    name: "Legacy",
+    serverUrl: "https://legacy.example.com",
+    budgetId: "sync-legacy",
+    serverPasswordEnc: encrypt("legacy-pw"),
+    encryptionPasswordEnc: null,
+  });
+  const row = profiles.get(id)!;
+  assert.equal(row.auth_method, "password");
+  assert.equal(decrypt(row.server_password_enc), "legacy-pw");
+});
+
+test("profiles.create: an explicit auth_method is stored; update can change and preserve it", () => {
+  const id = profiles.create({
+    ownerUserId: adminId,
+    name: "Keyed",
+    serverUrl: "https://keyed.example.com",
+    budgetId: "sync-keyed",
+    serverPasswordEnc: encrypt("KEY"),
+    encryptionPasswordEnc: null,
+    authMethod: "apikey",
+  });
+  assert.equal(profiles.get(id)!.auth_method, "apikey");
+
+  // Omitting authMethod on update keeps the stored method.
+  profiles.update(id, {
+    name: "Keyed Renamed",
+    serverUrl: "https://keyed.example.com",
+    budgetId: "sync-keyed",
+  });
+  assert.equal(profiles.get(id)!.auth_method, "apikey");
+
+  // Providing a new method switches it in the row.
+  profiles.update(id, {
+    name: "Keyed Renamed",
+    serverUrl: "https://keyed.example.com",
+    budgetId: "sync-keyed",
+    serverPasswordEnc: encrypt("PW"),
+    authMethod: "password",
+  });
+  assert.equal(profiles.get(id)!.auth_method, "password");
+});
+
+test("migration 0013: pre-migration rows default to 'password' and keep their ciphertext", () => {
+  const conn = new Database(":memory:");
+  const dir = new URL("migrations/", import.meta.url);
+  const files = fs
+    .readdirSync(fileURLToPath(dir))
+    .filter((f) => f.endsWith(".sql") && f < "0013_profile_auth_method.sql")
+    .sort();
+  for (const f of files) {
+    conn.exec(fs.readFileSync(fileURLToPath(new URL(f, dir)), "utf8"));
+  }
+
+  // Insert a row under schema 0012: no auth_method column yet.
+  conn.exec(
+    `INSERT INTO users (id, username, password_hash, role, created_at, updated_at)
+     VALUES (1, 'legacy', 'x', 'member', 0, 0)`,
+  );
+  conn.exec(
+    `INSERT INTO profiles
+       (owner_user_id, name, server_url, budget_id, server_password_enc, encryption_password_enc, created_at, updated_at)
+     VALUES (1, 'Legacy', 'https://b.example', 'sync-1', 'CIPHERTEXT_KEEP', NULL, 0, 0)`,
+  );
+
+  // Apply the real 0013 migration SQL.
+  conn.exec(
+    fs.readFileSync(fileURLToPath(new URL("0013_profile_auth_method.sql", dir)), "utf8"),
+  );
+
+  const row = conn.prepare("SELECT * FROM profiles").get() as {
+    auth_method: string;
+    server_password_enc: string;
+  };
+  assert.equal(row.auth_method, "password", "legacy rows default to the password method");
+  assert.equal(row.server_password_enc, "CIPHERTEXT_KEEP", "ciphertext is never re-encrypted");
+
+  // An invalid auth_method value is rejected by the CHECK constraint.
+  assert.throws(
+    () =>
+      conn.exec(
+        `INSERT INTO profiles
+           (owner_user_id, name, server_url, budget_id, server_password_enc, encryption_password_enc, auth_method, created_at, updated_at)
+         VALUES (1, 'Bad', 'https://b.example', 'sync-2', 'x', NULL, 'bogus', 0, 0)`,
+      ),
+    /CHECK/,
+  );
+  conn.close();
 });

@@ -19,7 +19,50 @@ than redirecting to the bank. Many smaller banks and credit unions fall here.
 ## Image
 
 ```bash
-docker pull rickyv33/plaid-importer:latest
+docker pull ghcr.io/sepffuzzball/plaid-importer-actual-budget:feat-actual-api-key
+```
+
+This fork publishes its image to GitHub Container Registry at
+`ghcr.io/sepffuzzball/plaid-importer-actual-budget`. The `Container` workflow
+(`.github/workflows/container.yml`) builds, smoke-tests, and pushes it on every
+push to `main` or `feat/**`, on `v*` tags, and is also triggered by pull
+requests (build + test only, no publish).
+
+### Image tags
+
+| Tag                  | When it exists                                                                     |
+|----------------------|------------------------------------------------------------------------------------|
+| `feat-actual-api-key`| Branch tag for the current `feat/actual-api-key` work. Slashes in branch names become dashes (`feat/foo` → `feat-foo`). |
+| `sha-<7char>`        | Immutable tag for a specific commit — preferred for reproducibly pinning a release. |
+| `latest`             | Only on `main` / stable; never published from a feature branch.                     |
+| `3.1.0`, `3.1`       | Semver tags from `v*` tag pushes (e.g. a `v3.1.0` tag yields `3.1.0` and `3.1`).     |
+
+The immutable `sha-<7char>` tag is the safest thing to pin. `latest` is only
+guaranteed to move on `main` / stable releases, never from a feature branch.
+
+> **First-publish caveat:** a brand-new GHCR package is created **private** by
+> default. Until the owner makes it public (or you configure a Kubernetes / host
+> `imagePullSecret` for `ghcr.io`), a bare `docker pull` may fail with a
+> registry auth error. Don't assume anonymous pull works out of the box for a
+> freshly created package.
+
+The app's runtime contract is unchanged from the upstream image: it serves on
+container port `8080`, stores data under `/app/data`, and reads all
+configuration (including the `APP_USER` / `APP_PASSWORD` / `SESSION_SECRET` /
+`TOKEN_ENCRYPTION_KEY` / `PLAID_*` / `ACTUAL_*` secrets) from environment
+variables. No extra runtime env vars or volume mounts are needed beyond what the
+Run section below already documents. The image is versioned identically (via
+the repo-root `VERSION` file → `ARG VERSION` → `APP_VERSION`), so version
+reporting is unchanged.
+
+### Building the image
+
+```bash
+# Build locally (linux/amd64) and load into the local Docker engine.
+docker buildx build --platform linux/amd64 -t plaid-importer:local --load .
+
+# Run the CI smoke build only (no push):
+#   checkout, setup-buildx, build with load:true, run, wait for /healthz.
 ```
 
 ### Version reporting
@@ -49,7 +92,7 @@ docker run -d --name plaid-importer \
   -v "$PWD/data:/app/data" \
   --env-file .env \
   --restart unless-stopped \
-  rickyv33/plaid-importer:latest
+  ghcr.io/sepffuzzball/plaid-importer-actual-budget:feat-actual-api-key
 ```
 
 - `/app/data` holds the SQLite DB and the Actual cache; keep it on a persistent
@@ -66,7 +109,7 @@ docker run -d --name plaid-importer \
 | Field                         | Value                                                                       |
 |-------------------------------|-----------------------------------------------------------------------------|
 | Name                          | `plaid-importer`                                                            |
-| Repository                    | `rickyv33/plaid-importer:latest`                                            |
+| Repository                    | `ghcr.io/sepffuzzball/plaid-importer-actual-budget:feat-actual-api-key`     |
 | Network Type                  | `bridge` (or `br0` with a dedicated IP)                                     |
 | Port                          | host `8080` → container `8080`                                              |
 | Path                          | host `/mnt/user/appdata/plaid-importer` → container `/app/data`             |
@@ -81,7 +124,8 @@ docker run -d --name plaid-importer \
 | Env `PLAID_ENV`               | `production`                                                                |
 | Env `PLAID_REDIRECT_URI`      | `${APP_URL}/link/oauth-return`, must match the Plaid dashboard exactly      |
 | Env `ACTUAL_SERVER_URL`       | optional; default Actual server URL the New-profile form pre-fills          |
-| Env `ACTUAL_SERVER_PASSWORD`  | optional; default server password used when the form field is left blank    |
+| Env `ACTUAL_SERVER_PASSWORD`  | optional; default server password used when the form field is left blank     |
+| Env `ACTUAL_SERVER_API_KEY`   | optional; default API key (API-key mode only) used when left blank and the form's server URL matches `ACTUAL_SERVER_URL` |
 | Env `LOG_LEVEL`               | `info` (or `debug` while shaking it out)                                    |
 | Restart policy                | `Unless stopped`                                                            |
 
@@ -104,6 +148,49 @@ in front so the public `APP_URL` is HTTPS. Configuring that is up to you.
   hosts (off by default, since a self-hosted Actual server is usually on a LAN).
 - Don't ship `NODE_TLS_REJECT_UNAUTHORIZED=0`; fix the cert chain or use
   `NODE_EXTRA_CA_CERTS` if your Actual server has a custom CA.
+
+## Actual credentials: password vs. API key
+
+Each profile authenticates to its Actual server using one of two modes, recorded
+on the profile in the database. Whichever credential you use is **stored
+encrypted** with `TOKEN_ENCRYPTION_KEY`, so at rest on the persistent volume it is
+never readable as plaintext (the same key also protects Plaid access tokens).
+
+This is encryption **at rest**, not a pass-through: to authenticate to Actual the
+backend necessarily **decrypts** the stored credential and sends the plaintext
+password or API key outbound over the HTTPS link to the Actual server. The
+credential is never echoed back to the page (the edit form sends blank and the
+backend keeps the stored value) and never appears in API responses; sync/API
+failures are recorded or logged as fixed operation reasons
+(`actual_unreachable`, `actual_import_failed`, `delete_failed`, `update_failed`)
+rather than raw SDK messages. Synchronized logs run the Actual SDK with
+`verbose: false`, which suppresses the SDK's per-call diagnostic output so the
+plaintext credential is not printed to stdout/stderr during a sync.
+
+- **Server-password mode** is the original behaviour. The form's password field
+  is used as-is, or falls back to `ACTUAL_SERVER_PASSWORD` when blank.
+- **API-key mode** uses a key from Actual (Actual Settings > General > Security >
+  API keys), scoped to the target budget. The form's API-key field is used
+  as-is, and `ACTUAL_SERVER_API_KEY` is used as a fallback only when blank **and**
+  the requested server URL matches `ACTUAL_SERVER_URL` (same origin + normalized
+  path). A key configured for one server is never silently substituted for a
+  different server, and `ACTUAL_SERVER_API_KEY` never affects a profile that stays
+  in password mode.
+
+Rules enforced on save:
+
+- Leaving the current mode's credential blank on edit keeps the stored encrypted
+  value.
+- Switching modes (password ↔ API key) always requires entering the new
+  credential — previously stored secrets and environment defaults are not reused.
+- A non-blank credential that belongs to the other mode (e.g. a password field
+  used on an API-key profile) is rejected rather than silently switching modes.
+
+End-to-end encryption of a budget is independent of server auth: the profile's
+encryption password still decrypts the budget after it is downloaded. If you use
+OIDC/SSO enforcement on the Actual server, API-key mode still works — Actual 26.12+
+accepts API keys even with OIDC enforcement. Account routing to Actual budgets
+(account mapping) is unaffected.
 
 ## Troubleshooting
 

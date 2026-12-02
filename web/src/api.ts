@@ -22,7 +22,19 @@ export type SyncResult = {
   synced: { itemId: string; imported: number; lastSyncedAt: number | null }[];
   skipped: { itemId: string; name: string; retryAfterMinutes: number }[];
 };
-export type ProfileInput = { name: string; serverUrl: string; budgetId: string; serverPassword: string; encryptionPassword: string };
+/** How a profile signs in to its Actual server. Legacy profiles are "password". */
+export type AuthMethod = "password" | "apikey";
+/** The credential for one auth method. Only the matching field is ever sent. */
+export type ServerAuth = { authMethod: "password"; serverPassword: string } | { authMethod: "apikey"; serverApiKey: string };
+export type ProfileInput = { name: string; serverUrl: string; budgetId: string; encryptionPassword: string } & ServerAuth;
+
+/**
+ * Pairs a typed secret with its method, so a password is never sent as a key or the other way round.
+ * API keys are trimmed (whitespace-only is blank, as on the server); passwords go exactly as typed.
+ */
+export function serverAuth(authMethod: AuthMethod, secret: string): ServerAuth {
+  return authMethod === "apikey" ? { authMethod, serverApiKey: secret.trim() } : { authMethod, serverPassword: secret };
+}
 export type ScheduleInput = { name: string; daysOfWeek: number[]; timeOfDay: string; repeatWeeks: number; timezone: string; plaidItemIds: string[] };
 
 /** A failed call: `code` is the server's error (a catalog key, or a code like "plaid_link_token_failed"). */
@@ -83,8 +95,8 @@ export const api = {
   createProfile: (body: ProfileInput) => call<{ id: number }>("/api/profiles", { method: "POST", body }),
   updateProfile: (id: number, body: ProfileInput) => call<{ id: number }>(`/api/profiles/${id}`, { method: "PUT", body }),
   deleteProfile: (id: number) => call<null>(`/profiles/${id}/delete`, { method: "POST" }),
-  budgets: (serverUrl: string, serverPassword: string) =>
-    call<{ budgets: { syncId: string; name: string }[] }>("/profiles/budgets", { method: "POST", body: { serverUrl, serverPassword } }),
+  budgets: (serverUrl: string, auth: ServerAuth) =>
+    call<{ budgets: { syncId: string; name: string }[] }>("/profiles/budgets", { method: "POST", body: { serverUrl, ...auth } }),
   setMapping: (profileId: number, plaidAccountId: string, actualAccountId: string | null) =>
     actualAccountId === null
       ? call<null>(`/profiles/${profileId}/mappings/${encodeURIComponent(plaidAccountId)}`, { method: "DELETE" })

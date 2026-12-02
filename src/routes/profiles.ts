@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { config } from "../config.js";
 import { connectionForProfile, listBudgets, profileCacheDir } from "../actual/client.js";
+import { resolveApiKey } from "../actual/serverUrl.js";
 import { invalidateAccountsCache, listAccountsForProfile } from "../actual/accounts.js";
 import { requireAdmin, requireUserId } from "../auth/middleware.js";
 import {
@@ -18,21 +19,43 @@ import { assertSafeServerUrl } from "../profiles/hostname.js";
 
 export function registerProfileRoutes(app: FastifyInstance): void {
   // Fetch the budgets available on a server, for the dynamic dropdown. A blank
-  // password falls back to the configured ACTUAL_SERVER_PASSWORD (server-side,
-  // never echoed), so the env-default case works without exposing the secret.
+  // password/key falls back to the configured ACTUAL_SERVER_PASSWORD /
+  // ACTUAL_SERVER_API_KEY (server-side, never echoed), so the env-default case
+  // works without exposing the secret.
   const budgetsBody = z.object({
     serverUrl: z.string().min(1),
+    authMethod: z.enum(["password", "apikey"]).optional().default("password"),
     serverPassword: z.string().optional().default(""),
+    serverApiKey: z.string().optional().default(""),
   });
   app.post("/profiles/budgets", async (req, reply) => {
     if (requireUserId(req, reply) === undefined) return;
     const parsed = budgetsBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid_body" });
-    const serverPassword =
-      parsed.data.serverPassword.length > 0
-        ? parsed.data.serverPassword
-        : config.ACTUAL_SERVER_PASSWORD ?? "";
-    if (serverPassword.length === 0) return reply.code(400).send({ error: "password_required" });
+    const method = parsed.data.authMethod;
+    const serverPassword = parsed.data.serverPassword;
+    const serverApiKey = parsed.data.serverApiKey;
+    let credential: string;
+    if (method === "apikey") {
+      // A nonblank password while in API-key mode is a mismatch (passwords are
+      // taken as typed, so whitespace-only still counts as nonblank).
+      if (serverPassword.length > 0) return reply.code(400).send({ error: "wrong_auth_method" });
+      const resolved = resolveApiKey({
+        requestKey: serverApiKey,
+        serverUrl: parsed.data.serverUrl,
+        envKey: config.ACTUAL_SERVER_API_KEY ?? "",
+        envUrl: config.ACTUAL_SERVER_URL ?? "",
+        wrongMode: false,
+      });
+      if (!resolved.ok) return reply.code(400).send({ error: "api_key_required" });
+      credential = resolved.key;
+    } else {
+      // A nonblank API key while in password mode is a mismatch (API keys are
+      // trimmed, so whitespace-only counts as blank).
+      if (serverApiKey.trim().length > 0) return reply.code(400).send({ error: "wrong_auth_method" });
+      credential = serverPassword.length > 0 ? serverPassword : (config.ACTUAL_SERVER_PASSWORD ?? "");
+      if (credential.length === 0) return reply.code(400).send({ error: "password_required" });
+    }
     try {
       await assertSafeServerUrl(parsed.data.serverUrl, { blockPrivate: config.blockPrivateActualHosts });
     } catch {
@@ -41,12 +64,15 @@ export function registerProfileRoutes(app: FastifyInstance): void {
     try {
       const budgets = await listBudgets({
         serverUrl: parsed.data.serverUrl,
-        serverPassword,
+        authMethod: method,
+        credential,
         cacheDir: path.join(config.ACTUAL_CACHE_DIR, "_budgetlist"),
       });
       return reply.send({ budgets });
-    } catch (err) {
-      app.log.warn({ err }, "list_budgets_failed");
+    } catch {
+      // Sanitized: Actual errors (auth, network, bad API key) are never echoed,
+      // and the log line must not leak the plaintext credential.
+      app.log.warn("list_budgets_failed");
       return reply.code(502).send({ error: "unreachable" });
     }
   });

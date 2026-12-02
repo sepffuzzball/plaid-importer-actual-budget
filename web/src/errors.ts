@@ -16,6 +16,7 @@ const CODES: Record<string, string> = {
   sync_failed: "errors.sync",
   unreachable: "profile.budgetsError",
   password_required: "profile.errServerPw",
+  api_key_required: "profile.errServerApiKey",
   invalid_url: "profile.errServerUrl",
   not_found: "errors.notFound",
   forbidden: "errors.forbidden",
