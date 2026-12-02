@@ -37,10 +37,12 @@ const schema = z.object({
   PLAID_REDIRECT_URI: z.string().url().optional().or(z.literal("")),
 
   // Optional defaults the New-profile form pre-fills (blank server password on
-  // the form falls back to ACTUAL_SERVER_PASSWORD). Budgets are chosen per
-  // profile in the UI, so there is no server-wide budget/encryption setting.
+  // the form falls back to ACTUAL_SERVER_PASSWORD; blank API key falls back to
+  // ACTUAL_SERVER_API_KEY). Budgets are chosen per profile in the UI, so there
+  // is no server-wide budget/encryption setting.
   ACTUAL_SERVER_URL: z.string().optional().default(""),
   ACTUAL_SERVER_PASSWORD: z.string().optional().default(""),
+  ACTUAL_SERVER_API_KEY: z.string().optional().default(""),
 
   DATABASE_PATH: z.string().default("./data/plaid-importer.db"),
   ACTUAL_CACHE_DIR: z.string().default("./data/actual-cache"),

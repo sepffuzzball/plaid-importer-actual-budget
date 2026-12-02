@@ -787,7 +787,11 @@ export type ProfileRow = {
   name: string;
   server_url: string;
   budget_id: string;
+  // Legacy column name: holds the encrypted secret (server password OR server
+  // API key) for the profile's auth_method. Documented as legacy because it
+  // predates API-key support and is now reused for either credential.
   server_password_enc: string;
+  auth_method: "password" | "apikey";
   encryption_password_enc: string | null;
   created_at: number;
   updated_at: number;
@@ -821,12 +825,15 @@ export const profiles = {
     budgetId: string;
     serverPasswordEnc: string;
     encryptionPasswordEnc: string | null;
+    /** Defaults to 'password'. The encrypted secret in `serverPasswordEnc` is
+     *  interpreted per this method (password or API key). */
+    authMethod?: "password" | "apikey";
   }): number {
     const info = db()
       .prepare(
         `INSERT INTO profiles
-           (owner_user_id, name, server_url, budget_id, server_password_enc, encryption_password_enc, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (owner_user_id, name, server_url, budget_id, server_password_enc, encryption_password_enc, auth_method, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.ownerUserId,
@@ -835,6 +842,7 @@ export const profiles = {
         row.budgetId,
         row.serverPasswordEnc,
         row.encryptionPasswordEnc,
+        row.authMethod ?? "password",
         now(),
         now(),
       );
@@ -849,6 +857,7 @@ export const profiles = {
       budgetId: string;
       serverPasswordEnc?: string | undefined; // omit to keep existing
       encryptionPasswordEnc?: string | null | undefined; // omit to keep existing
+      authMethod?: "password" | "apikey" | undefined; // omit to keep existing
     },
   ): void {
     // Build a dynamic SET so blank secret fields keep the existing values.
@@ -861,6 +870,10 @@ export const profiles = {
     if (row.encryptionPasswordEnc !== undefined) {
       sets.push("encryption_password_enc = ?");
       args.push(row.encryptionPasswordEnc);
+    }
+    if (row.authMethod !== undefined) {
+      sets.push("auth_method = ?");
+      args.push(row.authMethod);
     }
     args.push(id);
     db().prepare(`UPDATE profiles SET ${sets.join(", ")} WHERE id = ?`).run(...args);

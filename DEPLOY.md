@@ -81,7 +81,8 @@ docker run -d --name plaid-importer \
 | Env `PLAID_ENV`               | `production`                                                                |
 | Env `PLAID_REDIRECT_URI`      | `${APP_URL}/link/oauth-return`, must match the Plaid dashboard exactly      |
 | Env `ACTUAL_SERVER_URL`       | optional; default Actual server URL the New-profile form pre-fills          |
-| Env `ACTUAL_SERVER_PASSWORD`  | optional; default server password used when the form field is left blank    |
+| Env `ACTUAL_SERVER_PASSWORD`  | optional; default server password used when the form field is left blank     |
+| Env `ACTUAL_SERVER_API_KEY`   | optional; default API key (API-key mode only) used when left blank and the form's server URL matches `ACTUAL_SERVER_URL` |
 | Env `LOG_LEVEL`               | `info` (or `debug` while shaking it out)                                    |
 | Restart policy                | `Unless stopped`                                                            |
 
@@ -104,6 +105,49 @@ in front so the public `APP_URL` is HTTPS. Configuring that is up to you.
   hosts (off by default, since a self-hosted Actual server is usually on a LAN).
 - Don't ship `NODE_TLS_REJECT_UNAUTHORIZED=0`; fix the cert chain or use
   `NODE_EXTRA_CA_CERTS` if your Actual server has a custom CA.
+
+## Actual credentials: password vs. API key
+
+Each profile authenticates to its Actual server using one of two modes, recorded
+on the profile in the database. Whichever credential you use is **stored
+encrypted** with `TOKEN_ENCRYPTION_KEY`, so at rest on the persistent volume it is
+never readable as plaintext (the same key also protects Plaid access tokens).
+
+This is encryption **at rest**, not a pass-through: to authenticate to Actual the
+backend necessarily **decrypts** the stored credential and sends the plaintext
+password or API key outbound over the HTTPS link to the Actual server. The
+credential is never echoed back to the page (the edit form sends blank and the
+backend keeps the stored value) and never appears in API responses; sync/API
+failures are recorded or logged as fixed operation reasons
+(`actual_unreachable`, `actual_import_failed`, `delete_failed`, `update_failed`)
+rather than raw SDK messages. Synchronized logs run the Actual SDK with
+`verbose: false`, which suppresses the SDK's per-call diagnostic output so the
+plaintext credential is not printed to stdout/stderr during a sync.
+
+- **Server-password mode** is the original behaviour. The form's password field
+  is used as-is, or falls back to `ACTUAL_SERVER_PASSWORD` when blank.
+- **API-key mode** uses a key from Actual (Actual Settings > General > Security >
+  API keys), scoped to the target budget. The form's API-key field is used
+  as-is, and `ACTUAL_SERVER_API_KEY` is used as a fallback only when blank **and**
+  the requested server URL matches `ACTUAL_SERVER_URL` (same origin + normalized
+  path). A key configured for one server is never silently substituted for a
+  different server, and `ACTUAL_SERVER_API_KEY` never affects a profile that stays
+  in password mode.
+
+Rules enforced on save:
+
+- Leaving the current mode's credential blank on edit keeps the stored encrypted
+  value.
+- Switching modes (password ↔ API key) always requires entering the new
+  credential — previously stored secrets and environment defaults are not reused.
+- A non-blank credential that belongs to the other mode (e.g. a password field
+  used on an API-key profile) is rejected rather than silently switching modes.
+
+End-to-end encryption of a budget is independent of server auth: the profile's
+encryption password still decrypts the budget after it is downloaded. If you use
+OIDC/SSO enforcement on the Actual server, API-key mode still works — Actual 26.12+
+accepts API keys even with OIDC enforcement. Account routing to Actual budgets
+(account mapping) is unaffected.
 
 ## Troubleshooting
 

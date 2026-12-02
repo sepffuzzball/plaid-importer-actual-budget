@@ -333,7 +333,7 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
       for (const acctId of accountIdsNeedingMap) {
         try {
           mapsByActualAccount.set(acctId, await buildImportedIdMap(api, acctId));
-        } catch (err) {
+        } catch {
           const removals = removalsByActualAccount.get(acctId) ?? [];
           for (const r of removals) {
             syncOrphanDeletes.insert({
@@ -343,7 +343,7 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
               payeeName: null,
               amountCents: null,
               date: null,
-              errorReason: `lookup_failed: ${errMsg(err)}`,
+              errorReason: "lookup_failed",
             });
           }
           removalsByActualAccount.delete(acctId);
@@ -383,8 +383,8 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
               imported: (prev?.imported ?? 0) + count,
               reason: prev?.reason ?? null,
             });
-          } catch (err) {
-            markFail(plaidAccountId, errMsg(err));
+          } catch {
+            markFail(plaidAccountId, "actual_import_failed");
           }
         }
       }
@@ -394,12 +394,12 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
         await processRemovals(api, runId, actualAccountId, removals, map, log);
       }
     });
-  } catch (err) {
+  } catch {
     // Budget unreachable / init or download failed — fail the whole profile,
     // advance no watermarks so it retries from the journal next run.
     for (const plan of plans) {
       for (const plaidAccountId of plan.accountIds) {
-        markFail(plaidAccountId, `actual_unreachable: ${errMsg(err)}`);
+        markFail(plaidAccountId, "actual_unreachable");
       }
     }
   }
@@ -453,9 +453,4 @@ function buildJournalEvents(delta: ItemDelta): Array<{
     events.push({ plaidAccountId: r.account_id ?? "", eventType: "removed", plaidTxnId: r.transaction_id ?? "", payloadEnc: null });
   }
   return events;
-}
-
-function errMsg(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  return String(e);
 }

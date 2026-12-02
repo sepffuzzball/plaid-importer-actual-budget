@@ -235,7 +235,9 @@ export async function processRemovals(
       // if a future Actual version changes that, the throw lands in this catch and
       // becomes a regular orphan row.
       await api.deleteTransaction(match.id);
-    } catch (err) {
+    } catch {
+      // A raw Actual error message must not reach the DB (it could echo the
+      // credential). Record the fixed operation reason only.
       syncOrphanDeletes.insert({
         syncRunId: runId,
         plaidAccountId: r.plaidAccountId,
@@ -243,7 +245,7 @@ export async function processRemovals(
         payeeName: match.payee,
         amountCents: match.amount,
         date: match.date,
-        errorReason: `delete_failed: ${errMsg(err)}`,
+        errorReason: "delete_failed",
       });
     }
   }
@@ -311,7 +313,9 @@ export async function processPromotions(
         "promote: updated existing Actual row in place",
       );
       updated.push(p);
-    } catch (err) {
+    } catch {
+      // A raw Actual error message must not reach the log (it could echo the
+      // credential). Record the fixed operation reason only.
       log.warn(
         {
           actualAccountId,
@@ -320,7 +324,7 @@ export async function processPromotions(
           plaidPostedId: p.plaidPostedTransactionId,
           actualTxnId: match.id,
           outcome: "update_failed",
-          error: errMsg(err),
+          error: "update_failed",
         },
         "promote: updateTransaction threw; falling through to insert",
       );
@@ -335,9 +339,4 @@ function isoDateOffsetDays(from: Date, offsetDays: number): string {
   const d = new Date(from);
   d.setUTCDate(d.getUTCDate() + offsetDays);
   return d.toISOString().slice(0, 10);
-}
-
-function errMsg(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  return String(e);
 }

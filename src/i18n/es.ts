@@ -169,6 +169,15 @@ export const es: Record<string, string> = {
   "profile.errServerPw": "La contraseña del servidor es obligatoria.",
   "profile.errServerUrl": "La URL del servidor no es válida o no está permitida.",
   "profile.errDuplicate": "Ya tienes un perfil para este servidor y presupuesto.",
+  "profile.authMethod": "Método de autenticación",
+  "profile.passwordAuth": "Contraseña del servidor",
+  "profile.apiKeyAuth": "Clave de API",
+  "profile.apiKey": "Clave de API del servidor",
+  "profile.apiKeyHelp": "Crédela en Actual: Ajustes > General > Seguridad > Claves de API, y limítala a este presupuesto. El cifrado de extremo a extremo sigue siendo un ajuste aparte.",
+  "profile.errServerApiKey": "La clave de API del servidor es obligatoria.",
+  "profile.errAuthMethodChange": "Introduce la contraseña o la clave de API que coincida con el método de autenticación seleccionado.",
+  "profile.manualSyncIdHelp": "El Sync ID es el identificador del presupuesto en Actual. Los secretos nunca salen del servidor.",
+  "profile.apiKeyDefault": "Déjalo en blanco para usar la clave de API del servidor de la configuración.",
 
   // schedules
   "schedules.title": "Programaciones",

@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 import Fastify, { type FastifyInstance } from "fastify";
+import pino from "pino";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "plaid-importer-api-test-"));
 
@@ -24,6 +25,7 @@ const { runMigrations } = await import("../db/migrate.js");
 const { db } = await import("../db/client.js");
 const { plaidItems, profiles, schedules, settings, users, INITIAL_HISTORY_DAYS_KEY } = await import("../db/queries.js");
 const { registerApiRoutes } = await import("./api.js");
+const { registerProfileRoutes } = await import("./profiles.js");
 
 runMigrations();
 
@@ -161,5 +163,118 @@ test("POST /api/profiles: required fields, https only, password fallback, duplic
 
   // The edit form never carries secrets.
   const form = (await app.inject({ method: "GET", url: `/api/profiles/${ok.json().id}` })).json();
-  assert.deepEqual(Object.keys(form.profile).sort(), ["budgetId", "id", "name", "serverUrl"]);
+  assert.deepEqual(Object.keys(form.profile).sort(), ["authMethod", "budgetId", "id", "name", "serverUrl"]);
+  assert.equal("serverPassword" in form.profile, false);
+  assert.equal("server_password_enc" in form.profile, false);
+  assert.deepEqual(Object.keys(form.defaults).sort(), ["hasServerApiKey", "hasServerPassword", "serverUrl"]);
+});
+
+test("POST/PUT /api/profiles: API-key create, wrong-mode rejection, mode switch", async () => {
+  const app = await appFor(member);
+  const base = { name: "Keyed", serverUrl: "https://budget.example", budgetId: "bk1" };
+
+  const created = await app.inject({
+    method: "POST",
+    url: "/api/profiles",
+    payload: { ...base, authMethod: "apikey", serverApiKey: "SENTINEL_KEY_HTTP" },
+  });
+  assert.equal(created.statusCode, 200);
+  const id = created.json().id;
+  const row = profiles.getOwned(id, member)!;
+  assert.equal(row.auth_method, "apikey");
+  assert.notEqual(row.server_password_enc, "SENTINEL_KEY_HTTP");
+
+  // A non-blank password while API-key mode is selected is rejected.
+  const wrong = await app.inject({
+    method: "POST",
+    url: "/api/profiles",
+    payload: { name: "Dup", serverUrl: "https://budget.example", budgetId: "bk2", authMethod: "apikey", serverPassword: "pw" },
+  });
+  assert.equal(wrong.statusCode, 400);
+  assert.equal(wrong.json().error, "profile.errAuthMethodChange");
+
+  // Switching to password requires a fresh password; a blank one is rejected.
+  const switchMissing = await app.inject({
+    method: "PUT",
+    url: `/api/profiles/${id}`,
+    payload: { ...base, authMethod: "password", serverPassword: "" },
+  });
+  assert.equal(switchMissing.statusCode, 400);
+  assert.equal(switchMissing.json().error, "profile.errAuthMethodChange");
+
+  const switched = await app.inject({
+    method: "PUT",
+    url: `/api/profiles/${id}`,
+    payload: { ...base, authMethod: "password", serverPassword: "newpw" },
+  });
+  assert.equal(switched.statusCode, 200);
+  assert.equal(profiles.getOwned(id, member)!.auth_method, "password");
+});
+
+test("POST /profiles/budgets: sanitized response and logs never leak the credential", async () => {
+  const logs: string[] = [];
+  const stream = { write: (chunk: string) => void logs.push(chunk) };
+  const app = Fastify({ loggerInstance: pino({ level: "info" }, stream) });
+  app.addHook("onRequest", async (req) => {
+    (req as { session?: { userId: number; authed: boolean } }).session = { userId: member, authed: true };
+  });
+  registerProfileRoutes(app);
+  t_apps.push(app);
+
+  const sentinel = "SENTINEL_KEY_LOGS";
+  // Port 1 is closed, so the Actual init/discovery fails fast without a server.
+  const res = await app.inject({
+    method: "POST",
+    url: "/profiles/budgets",
+    payload: { serverUrl: "https://127.0.0.1:1", authMethod: "apikey", serverApiKey: sentinel },
+  });
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.json().error, "unreachable");
+  const logText = logs.join("");
+  assert.ok(!logText.includes(sentinel), "captured logs contain no plaintext credential");
+  assert.ok(!logText.includes("serverPassword"), "captured logs contain no credential field name");
+  assert.ok(!logText.includes("serverPasswordEnc"), "captured logs contain no encrypted credential field");
+});
+
+test("POST /profiles/budgets: rejects a wrong-mode credential before any URL/default handling", async () => {
+  const app = Fastify();
+  app.addHook("onRequest", async (req) => {
+    (req as { session?: { userId: number; authed: boolean } }).session = { userId: member, authed: true };
+  });
+  registerProfileRoutes(app);
+  t_apps.push(app);
+
+  const inject = (payload: object) =>
+    app.inject({ method: "POST", url: "/profiles/budgets", payload });
+
+  // Nonblank password while in API-key mode (passwords are not trimmed, so
+  // whitespace-only still counts as nonblank) → wrong mode, not a fallback.
+  let res = await inject({ serverUrl: "https://budget.example", authMethod: "apikey", serverPassword: "pw" });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, "wrong_auth_method");
+
+  res = await inject({ serverUrl: "https://budget.example", authMethod: "apikey", serverPassword: " " });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, "wrong_auth_method");
+
+  // Nonblank API key while in password mode (keys are trimmed, so whitespace-only
+  // counts as blank) → wrong mode for a real key; blank is allowed.
+  res = await inject({ serverUrl: "https://budget.example", authMethod: "password", serverApiKey: "key" });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, "wrong_auth_method");
+
+  // A whitespace-only key in password mode is blank, not a wrong mode; with no
+  // configured password the flow still reports password_required (not wrong mode).
+  res = await inject({ serverUrl: "https://budget.example", authMethod: "password", serverApiKey: "   " });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, "password_required");
+
+  // Missing credential of the selected mode, before any network call.
+  res = await inject({ serverUrl: "https://budget.example", authMethod: "apikey" });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, "api_key_required");
+
+  res = await inject({ serverUrl: "https://budget.example", authMethod: "password" });
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.json().error, "password_required");
 });
