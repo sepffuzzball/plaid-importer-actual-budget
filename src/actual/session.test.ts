@@ -42,7 +42,7 @@ const {
   CLEANUP_ERROR_CODE,
   SESSION_ERROR_CODE,
 } = await import("./session.js");
-const { classifyUnhandledRejection, fenceError } = await import("./sessionWorker.js");
+const { classifyUnhandledRejection, fenceError, abortForFence } = await import("./sessionWorker.js");
 
 const DEFAULT_DB = path.resolve("node_modules/@actual-app/api/dist/default-db.sqlite");
 const LOCAL_BUDGET_ID = "Default-Test-Db";
@@ -104,6 +104,57 @@ function makeConn(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function listenHttp(server: http.Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("http server did not bind to a port");
+  return addr.port;
+}
+
+/**
+ * Start a LOCAL HTTP server that accepts a request and then HOLDS the response
+ * (never writes headers, never ends), so the request is guaranteed to be
+ * in-flight "before headers". Resolving `seen` synchronizes the test on the
+ * server having observed the request, so the test can abort at a precise point
+ * with no sleeps and no race.
+ */
+async function startHeldServer(t: {
+  after: (fn: () => void | Promise<void>) => void;
+}): Promise<{ baseUrl: string; seen: Promise<void> }> {
+  const seen = deferred<void>();
+  const server = http.createServer(() => {
+    seen.resolve();
+  });
+  const port = await listenHttp(server);
+  t.after(() => server.closeAllConnections());
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  return { baseUrl: `http://127.0.0.1:${port}`, seen: seen.promise };
+}
+
+/** Await a rejected promise and return the rejection reason. */
+async function captureReject(promise: Promise<unknown>): Promise<unknown> {
+  let rejection: unknown;
+  await assert.rejects(promise, (e: unknown) => {
+    rejection = e;
+    return true;
+  });
+  return rejection;
 }
 
 async function waitUntil(pred: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -961,4 +1012,135 @@ test("E2EE: the correct password reopens the encrypted cache and uploads staged 
   assert.equal(server.sawEncryptedMessages(), true, "commit must upload ENCRYPTED CRDT envelopes");
   assert.ok(server.hasFinancialId("IMP-ENC"), "the staged import must reach the server on commit");
   assert.deepEqual(fs.readdirSync(cacheDir), []);
+});
+
+// ---------------------------------------------------------------------------
+// Transport-fence abort regression.
+//
+// The worker's `closeTransportFence` previously called a bare `controller.abort()`,
+// which rejects an in-flight fetch with an UNMARKED AbortError. The SDK's
+// `postBinary` wraps that rejection in `PostError("network-failure", { cause })`
+// and the strict classifier only swallows the auto-sync rejection when `cause`
+// carries the private FENCE_MARKER (which a default AbortError never has), so it
+// fatally killed a post-ready worker. These tests prove that `abortForFence`
+// mints a marked AbortError whose identity propagates to a native fetch
+// rejection and through an SDK-style network-failure wrapper, without loosening
+// any fatal checks. They use the production helper (never a manual abort()) so a
+// regression back to a bare abort fails the suite.
+// ---------------------------------------------------------------------------
+
+test("transport fence: abortForFence aborts an in-flight native fetch with a marked AbortError that stays expected", async (t) => {
+  const { baseUrl, seen } = await startHeldServer(t);
+
+  const controller = new AbortController();
+  const fetchPromise = fetch(`${baseUrl}/sync/sync`, {
+    method: "POST",
+    body: Buffer.from("payload"),
+    signal: controller.signal,
+  });
+  await seen; // server observed the request headers: the fetch is in-flight before headers
+
+  abortForFence(controller); // production helper, NOT a manual abort()
+
+  const rejection = await captureReject(fetchPromise);
+  assert.equal(
+    rejection,
+    controller.signal.reason,
+    "the native fetch must reject with the controller's own AbortError reason",
+  );
+  assert.ok(rejection instanceof DOMException, "the fence reason must be an AbortError DOMException");
+  assert.equal((rejection as { name?: string }).name, "AbortError");
+  assert.equal((rejection as { code?: unknown }).code, "actual_session_failed");
+  assert.ok(rejection instanceof Error, "DOMException is an Error, so `instanceof Error` checks still hold");
+
+  // The SDK's postBinary wraps the rejection in `PostError("network-failure",
+  // { cause: err })`. Simulate that wrapper and prove the strict classifier sees
+  // our marker in `cause` and swallows it (expected), while a fenced rejection
+  // with the transport still OPEN is a genuine failure.
+  const wrapped = new Error("network");
+  (wrapped as { reason?: string }).reason = "network-failure";
+  (wrapped as { cause?: unknown }).cause = rejection;
+  assert.equal(
+    classifyUnhandledRejection(wrapped, false),
+    "expected",
+    "an SDK network-failure wrapper whose cause is a fenced abort must be the expected auto-sync rejection",
+  );
+  assert.equal(
+    classifyUnhandledRejection(wrapped, true),
+    "fatal",
+    "while the transport is open even a fenced rejection is a real failure",
+  );
+});
+
+test("transport fence: when an external abort wins first the SDK network-failure wrapper stays fatal", async (t) => {
+  const { baseUrl, seen } = await startHeldServer(t);
+
+  const external = new AbortController();
+  const fence = new AbortController();
+  const fetchPromise = fetch(`${baseUrl}/sync/sync`, {
+    method: "POST",
+    body: Buffer.from("payload"),
+    signal: AbortSignal.any([external.signal, fence.signal]),
+  });
+  await seen;
+
+  // An external (caller timeout / SDK signal) wins FIRST with an UNMARKED
+  // AbortError, then the fence closes before the rejection handler can run. The
+  // merged signal's reason is already settled, so abortForFence must not
+  // override it with our marker.
+  external.abort(new DOMException("request timed out", "AbortError"));
+  abortForFence(fence);
+
+  const rejection = await captureReject(fetchPromise);
+  assert.equal(rejection, external.signal.reason, "the winning external reason must remain the reject reason");
+  assert.equal((rejection as { name?: string }).name, "AbortError");
+
+  const wrapped = new Error("network");
+  (wrapped as { reason?: string }).reason = "network-failure";
+  (wrapped as { cause?: unknown }).cause = rejection;
+  assert.equal(
+    classifyUnhandledRejection(wrapped, false),
+    "fatal",
+    "an unmarked external abort wrapped by the SDK must stay fatal (never silently committed)",
+  );
+});
+
+test("transport fence: abortForFence aborts a Request input's carried signal merged with init.signal", async (t) => {
+  const { baseUrl, seen } = await startHeldServer(t);
+
+  const requestSignal = new AbortController();
+  const initSignal = new AbortController();
+  const request = new Request(`${baseUrl}/sync/sync`, {
+    method: "POST",
+    body: "payload",
+    signal: requestSignal.signal,
+  });
+  const fetchPromise = fetch(request, { signal: initSignal.signal });
+  await seen;
+
+  // The fence must be able to abort the signal carried BY the Request object, not
+  // just `init.signal`, because the shim merges `input.signal` into the fetch
+  // signal. Abort the Request-carried signal and prove the marked reason wins.
+  abortForFence(requestSignal);
+
+  const rejection = await captureReject(fetchPromise);
+  assert.equal(
+    rejection,
+    requestSignal.signal.reason,
+    "a Request-carried signal must abort the merged fetch",
+  );
+  assert.equal((rejection as { name?: string }).name, "AbortError");
+  assert.equal((rejection as { code?: unknown }).code, "actual_session_failed");
+});
+
+test("transport fence: a genuine unmarked network-failure stays fatal (no loosening)", () => {
+  // With the fix in place an SDK network-failure wrapper whose `cause` is NOT a
+  // fence marker (e.g. the real network dropped while the transport was closed)
+  // must remain fatal so the host fails rather than silently committing a stale
+  // session. No test loosening, no extra allowlisted codes.
+  const unmarked = new Error("network");
+  (unmarked as { reason?: string }).reason = "network-failure";
+  (unmarked as { cause?: unknown }).cause = new Error("real network error");
+  assert.equal(classifyUnhandledRejection(unmarked, false), "fatal");
+  assert.equal(classifyUnhandledRejection(unmarked, true), "fatal");
 });

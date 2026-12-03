@@ -29,10 +29,36 @@ const activeFetches = new Set<{ controller: AbortController; promise: Promise<un
 const FENCE_MARKER = Symbol("actual_transport_fenced");
 
 export function fenceError(): Error {
-  const e = new Error("Actual network fenced");
-  (e as { code?: string }).code = "actual_session_failed";
+  // A genuine AbortError DOMException (not a bare Error) so that a fence-close
+  // abort is indistinguishable from a native fetch abort to the SDK, which
+  // inspects `err.name === "AbortError"`. The private FENCE_MARKER still rides
+  // along so the strict classifier can identify OUR abort (vs. a caller/external
+  // abort) in the SDK `cause` chain.
+  const e = new DOMException("Actual network fenced", "AbortError");
+  // `code` is a getter-only accessor on DOMException.prototype, so a plain
+  // `.code = ...` assignment silently no-ops in sloppy mode and THROWS in strict
+  // (ESM) mode. Define an own data property instead.
+  Object.defineProperty(e, "code", {
+    value: "actual_session_failed",
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
   Object.defineProperty(e, FENCE_MARKER, { value: true });
   return e;
+}
+
+/**
+ * Abort a controller with a freshly minted fence marker. The SDK wraps a denied
+ * or aborted request in `PostError("network-failure", { cause })` and the strict
+ * classifier only swallows the auto-sync rejection when that `cause` carries the
+ * private FENCE_MARKER. A bare `controller.abort()` (no reason) rejects with an
+ * UNMARKED AbortError, so the SDK `cause` would be unmarked and the classifier
+ * would fatally kill a post-ready worker. Minting a fresh fence error per
+ * controller keeps the reason identity tied to the specific aborted request.
+ */
+export function abortForFence(controller: AbortController): void {
+  controller.abort(fenceError());
 }
 
 (globalThis as { fetch: typeof fetch }).fetch = (
@@ -79,7 +105,7 @@ async function closeTransportFence(): Promise<void> {
   allowTransport = false;
   for (const { controller } of activeFetches) {
     try {
-      controller.abort();
+      abortForFence(controller);
     } catch {
       // abort is best-effort
     }
