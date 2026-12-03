@@ -19,6 +19,117 @@ export const CALLABLE_METHODS = [
 ] as const;
 export type CallableMethod = (typeof CALLABLE_METHODS)[number];
 
+/**
+ * Closed set of worker lifecycle phases. The worker updates its local
+ * `currentPhase` IMMEDIATELY BEFORE each existing operation and reports it on
+ * every error response. The host only ever echoes a phase that is a member of
+ * this closed union; any unknown phase string is dropped (so an untrusted value
+ * can never leak into an error message).
+ */
+export type FailurePhase =
+  | "prepare_init"
+  | "prepare_download"
+  | "prepare_metadata"
+  | "fence_close"
+  | "staging_ready"
+  | "staging_rpc"
+  | "staging_close"
+  | "commit_init"
+  | "commit_metadata"
+  | "commit_download"
+  | "commit_sync"
+  | "commit_close";
+
+/**
+ * Where a worker failure was observed. `operation` is an error thrown while an
+ * explicit operation was running; `unhandled` is an unhandled-rejection handler
+ * firing. `origin` is diagnostic-only and never loosens any fatal check.
+ */
+export type FailureOrigin = "operation" | "unhandled";
+
+/**
+ * Closed set of SDK error codes/reasons that are safe to surface as diagnostics
+ * (they are stable machine-readable strings, never an English message, never a
+ * stack trace, never a URL, config, header or budget id). Extracted from a
+ * primitive `error.code` or `error.reason` ONLY if it is a member of this set;
+ * anything else is omitted so a raw/credential-bearing SDK value can never leak.
+ */
+export type WorkerDiagnosticCode =
+  | "download-failure"
+  | "internal"
+  | "out-of-sync"
+  | "invalid-schema"
+  | "clock-drift"
+  | "not-zip-file"
+  | "invalid-zip-file"
+  | "zip-too-large"
+  | "out-of-sync-migrations"
+  | "network-failure"
+  | "missing-key"
+  | "decrypt-failure"
+  | "token-expired"
+  | "invalid-password"
+  | "budget-not-found"
+  | "aborted";
+
+/** Optional diagnostics attached to an error response. */
+export type WorkerFailureDiagnostics = {
+  phase?: FailurePhase | undefined;
+  origin?: FailureOrigin | undefined;
+  diagnostic?: WorkerDiagnosticCode | undefined;
+};
+
+const VALID_FAILURE_PHASES: ReadonlySet<string> = new Set<FailurePhase>([
+  "prepare_init",
+  "prepare_download",
+  "prepare_metadata",
+  "fence_close",
+  "staging_ready",
+  "staging_rpc",
+  "staging_close",
+  "commit_init",
+  "commit_metadata",
+  "commit_download",
+  "commit_sync",
+  "commit_close",
+]);
+
+const VALID_FAILURE_ORIGINS: ReadonlySet<string> = new Set<FailureOrigin>([
+  "operation",
+  "unhandled",
+]);
+
+/**
+ * Static allowlist of SDK diagnostic codes. This is the host-side copy; the
+ * worker keeps its own identical copy (sessionWorker.ts) so it never has to
+ * import session.js at runtime (which would drag in config.js). Keep in sync.
+ */
+export const VALID_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set<WorkerDiagnosticCode>([
+  "download-failure",
+  "internal",
+  "out-of-sync",
+  "invalid-schema",
+  "clock-drift",
+  "not-zip-file",
+  "invalid-zip-file",
+  "zip-too-large",
+  "out-of-sync-migrations",
+  "network-failure",
+  "missing-key",
+  "decrypt-failure",
+  "token-expired",
+  "invalid-password",
+  "budget-not-found",
+  "aborted",
+]);
+
+export type SessionWorkerError = Error & {
+  code?: string;
+  phase?: FailurePhase;
+  origin?: FailureOrigin;
+  diagnosticCode?: WorkerDiagnosticCode;
+};
+
 export type SessionFetchStats = {
   realFetchCalls: number;
   deniedFetches: number;
@@ -55,10 +166,56 @@ function cleanupError(): ActualSessionCleanupError {
   return new ActualSessionCleanupError();
 }
 
-function rpcError(code: string): Error {
-  const e = new Error(code === SESSION_ERROR_CODE ? "Actual session failed" : code);
-  (e as { code?: string }).code = code;
+/**
+ * Build a fixed static RPC error (never a raw SDK message). When `diagnostics`
+ * is supplied, only members of the validated closed sets are echoed into the
+ * message and onto the error as own readonly properties; any untrusted or
+ * credential-bearing value is dropped so it can never leak. The public
+ * `code` is unchanged from the pre-diagnostic behaviour.
+ */
+export function rpcError(
+  code: string,
+  diagnostics?: WorkerFailureDiagnostics,
+): SessionWorkerError {
+  const phase =
+    diagnostics?.phase !== undefined && VALID_FAILURE_PHASES.has(diagnostics.phase)
+      ? diagnostics.phase
+      : undefined;
+  const origin =
+    diagnostics?.origin !== undefined && VALID_FAILURE_ORIGINS.has(diagnostics.origin)
+      ? diagnostics.origin
+      : undefined;
+  const diagnostic =
+    diagnostics?.diagnostic !== undefined && VALID_DIAGNOSTIC_CODES.has(diagnostics.diagnostic)
+      ? diagnostics.diagnostic
+      : undefined;
+  const base = code === SESSION_ERROR_CODE ? "Actual session failed" : code;
+  const e = new Error(base + formatDiagnosticsSuffix({ phase, origin, diagnostic })) as SessionWorkerError;
+  e.code = code;
+  if (phase !== undefined) {
+    Object.defineProperty(e, "phase", { value: phase, enumerable: true, writable: false, configurable: true });
+  }
+  if (origin !== undefined) {
+    Object.defineProperty(e, "origin", { value: origin, enumerable: true, writable: false, configurable: true });
+  }
+  if (diagnostic !== undefined) {
+    Object.defineProperty(e, "diagnosticCode", { value: diagnostic, enumerable: true, writable: false, configurable: true });
+  }
   return e;
+}
+
+/** ` [phase=... origin=... diagnostic=...]`, only for validated members. */
+function formatDiagnosticsSuffix(d: {
+  phase?: FailurePhase | undefined;
+  origin?: FailureOrigin | undefined;
+  diagnostic?: WorkerDiagnosticCode | undefined;
+}): string {
+  const parts: string[] = [];
+  if (d.phase !== undefined) parts.push(`phase=${d.phase}`);
+  if (d.origin !== undefined) parts.push(`origin=${d.origin}`);
+  if (d.diagnostic !== undefined) parts.push(`diagnostic=${d.diagnostic}`);
+  if (parts.length === 0) return "";
+  return ` [${parts.join(" ")}]`;
 }
 
 // ---------------------------------------------------------------------------
@@ -113,9 +270,9 @@ type PendingRequest = {
 type WorkerMessage =
   | { kind: "ready"; localBudgetId: string; fetchStats: SessionFetchStats }
   | { kind: "commit-ok" }
-  | { kind: "commit-error"; code: string }
+  | { kind: "commit-error"; code: string; phase?: FailurePhase; origin?: FailureOrigin; diagnostic?: WorkerDiagnosticCode }
   | { kind: "ok"; id: number; value: unknown }
-  | { kind: "error"; id: number; code: string }
+  | { kind: "error"; id: number; code: string; phase?: FailurePhase; origin?: FailureOrigin; diagnostic?: WorkerDiagnosticCode }
   | { kind: "closed"; fetchStats: SessionFetchStats };
 
 /**
@@ -334,7 +491,7 @@ export class SessionWorkerClient {
           clearTimeout(this.commitTimer);
           this.commitTimer = null;
         }
-        this.commitReject(rpcError(m.code));
+        this.commitReject(rpcError(m.code, { phase: m.phase, origin: m.origin, diagnostic: m.diagnostic }));
         return;
       }
       case "ok": {
@@ -349,10 +506,12 @@ export class SessionWorkerClient {
         // ("missing-key" / "decrypt-failure"). Any nonzero id is a per-call RPC
         // rejection.
         if (m.id === -1) {
-          this.failAll(rpcError(m.code));
+          this.failAll(rpcError(m.code, { phase: m.phase, origin: m.origin, diagnostic: m.diagnostic }));
           return;
         }
-        this.resolveResponse(m.id, (req) => req.reject(rpcError(m.code)));
+        this.resolveResponse(m.id, (req) =>
+          req.reject(rpcError(m.code, { phase: m.phase, origin: m.origin, diagnostic: m.diagnostic })),
+        );
         return;
       }
       case "closed": {

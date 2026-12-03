@@ -41,8 +41,15 @@ const {
   SessionWorkerClient,
   CLEANUP_ERROR_CODE,
   SESSION_ERROR_CODE,
+  VALID_DIAGNOSTIC_CODES,
+  rpcError,
 } = await import("./session.js");
-const { classifyUnhandledRejection, fenceError, abortForFence } = await import("./sessionWorker.js");
+const {
+  classifyUnhandledRejection,
+  fenceError,
+  abortForFence,
+  workerDiagnosticCodes,
+} = await import("./sessionWorker.js");
 
 const DEFAULT_DB = path.resolve("node_modules/@actual-app/api/dist/default-db.sqlite");
 const LOCAL_BUDGET_ID = "Default-Test-Db";
@@ -209,6 +216,8 @@ type ServerOpts = {
   syncResponse?: Buffer;
   /** Destroy the socket on /sync/sync instead of responding (network failure). */
   syncDestroy?: boolean;
+  /** Destroy the socket on /sync/download-user-file (download failure). */
+  downloadDestroy?: boolean;
 };
 
 /**
@@ -334,6 +343,12 @@ async function startBudgetServer(budgetId: string, opts: ServerOpts = {}): Promi
       return;
     }
     if (req.method === "GET" && u.pathname === "/sync/download-user-file") {
+      if (opts.downloadDestroy) {
+        // Simulate a socket dropped mid-download: the SDK's `download()` fetch
+        // rejects and surfaces as a `download-failure`.
+        res.destroy();
+        return;
+      }
       res.writeHead(200, { "content-type": "application/octet-stream" });
       res.end(serveZip);
       return;
@@ -793,8 +808,14 @@ test("commit worker: a sync network failure yields no ack", async (t) => {
 
   await assert.rejects(
     () => client.waitCommit(),
-    (e: { code?: string }) => e.code === "network-failure" || e.code === "actual_session_failed",
-    "a commit sync network failure must reject and never ack",
+    (e: { code?: string; message?: string }) =>
+      (e.code === "network-failure" || e.code === "actual_session_failed") &&
+      // The rejection must carry a meaningful commit stage and origin, without
+      // weakening the existing code-based assertion above.
+      e.message!.includes("phase=commit_download") &&
+      e.message!.includes("origin=operation") &&
+      e.message!.includes("diagnostic=network-failure"),
+    "a commit sync network failure must reject and never ack, with a meaningful commit phase",
   );
 });
 
@@ -821,8 +842,14 @@ test("commit worker: a partial HTTP 200 protocol error yields no ack", async (t)
 
   await assert.rejects(
     () => client.waitCommit(),
-    (e: { code?: string }) => e.code === "actual_session_failed",
-    "a malformed 200 sync body must fail the commit and yield no ack",
+    (e: { code?: string; message?: string }) =>
+      e.code === "actual_session_failed" &&
+      // The malformed-200 failure surfaces during the commit's reopen/sync
+      // (downloadBudget), so the message must pinpoint the commit stage without
+      // loosening the reject.
+      e.message!.includes("phase=commit_download") &&
+      e.message!.includes("origin=operation"),
+    "a malformed 200 sync body must fail the commit and yield no ack, with a meaningful commit phase",
   );
 });
 
@@ -1143,4 +1170,132 @@ test("transport fence: a genuine unmarked network-failure stays fatal (no loosen
   (unmarked as { cause?: unknown }).cause = new Error("real network error");
   assert.equal(classifyUnhandledRejection(unmarked, false), "fatal");
   assert.equal(classifyUnhandledRejection(unmarked, true), "fatal");
+});
+
+// ---------------------------------------------------------------------------
+// Diagnostic propagation (loss diagnostics only — never a fatal-check change).
+//
+// The worker reports a PHASE, an ORIGIN and an optional static DIAGNOSTIC on
+// every error response so the host/CI reporter can pinpoint the cause without
+// leaking a raw SDK message (which could echo the credential). The public
+// `code` and every fatal check are unchanged; these tests prove the diagnostic
+// phase/origin are attached while the credential never leaks.
+// ---------------------------------------------------------------------------
+
+test("staging worker: a download socket failure exposes prepare_download diagnostics without leaking the credential", async (t) => {
+  const budgetId = "sync-download-fail";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "dlfail-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  const server = await startBudgetServer(budgetId, { downloadDestroy: true });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir);
+
+  const client = spawnSessionWorker(buildStagingData(conn, sessionDir));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await assert.rejects(
+    () => client.waitReady(),
+    (e: { code?: string; message?: string }) => {
+      assert.equal(
+        e.code,
+        "actual_session_failed",
+        "a download failure must keep the static public code (no new fatal code)",
+      );
+      assert.ok(
+        e.message!.includes("phase=prepare_download"),
+        `expected prepare_download phase in message, got: ${e.message}`,
+      );
+      assert.ok(
+        e.message!.includes("origin=operation"),
+        `expected operation origin in message, got: ${e.message}`,
+      );
+      assert.ok(
+        e.message!.includes("diagnostic=download-failure"),
+        `expected download-failure diagnostic in message, got: ${e.message}`,
+      );
+      // The inherited credential must never surface in the reported message.
+      assert.ok(
+        !e.message!.includes("SENTINEL_INHERITED_PW"),
+        `credential sentinel must not leak into the message: ${e.message}`,
+      );
+      return true;
+    },
+    "a download socket failure must fail ready with prepare_download diagnostics",
+  );
+});
+
+test("diagnostic allowlist: the worker and host closed sets stay in sync", () => {
+  // The worker keeps its own local copy (so it never imports session.js at
+  // runtime); the host validates against its own. If they drift, a code the
+  // worker extracts could be silently dropped by the host, losing diagnostics.
+  assert.deepEqual(
+    [...workerDiagnosticCodes].sort(),
+    [...VALID_DIAGNOSTIC_CODES].sort(),
+    "the worker and host diagnostic allowlists must contain the exact same codes",
+  );
+});
+
+test("rpcError: formats validated phase/origin/diagnostic diagnostics", () => {
+  const e = rpcError(SESSION_ERROR_CODE, {
+    phase: "prepare_download",
+    origin: "operation",
+    diagnostic: "download-failure",
+  });
+  assert.equal(e.code, "actual_session_failed", "the public code must be unchanged");
+  assert.equal(
+    e.message,
+    "Actual session failed [phase=prepare_download origin=operation diagnostic=download-failure]",
+  );
+  assert.equal(e.phase, "prepare_download");
+  assert.equal(e.origin, "operation");
+  assert.equal(e.diagnosticCode, "download-failure");
+});
+
+test("rpcError: an unhandled origin is formatted and validated", () => {
+  const e = rpcError(SESSION_ERROR_CODE, {
+    phase: "fence_close",
+    origin: "unhandled",
+    diagnostic: "network-failure",
+  });
+  assert.ok(e.message.includes("origin=unhandled"), `expected unhandled origin, got: ${e.message}`);
+  assert.ok(e.message.includes("phase=fence_close"), `expected fence_close phase, got: ${e.message}`);
+  assert.ok(e.message.includes("diagnostic=network-failure"), `expected network-failure diagnostic, got: ${e.message}`);
+  assert.equal(e.origin, "unhandled");
+  assert.equal(e.diagnosticCode, "network-failure");
+});
+
+test("rpcError: untrusted phase/diagnostic strings (incl. secrets) are ignored, never echoed", () => {
+  const e = rpcError(
+    SESSION_ERROR_CODE,
+    {
+      phase: "SENTINEL_PHASE",
+      origin: "operation",
+      diagnostic: "sk-SENTINEL_SECRET",
+    } as unknown as Parameters<typeof rpcError>[1],
+  );
+  // The message must not echo the bogus phase or the secret diagnostic.
+  assert.equal(e.message, "Actual session failed [origin=operation]");
+  assert.ok(!e.message.includes("SENTINEL_PHASE"), `untrusted phase leaked: ${e.message}`);
+  assert.ok(!e.message.includes("SENTINEL_SECRET"), `secret diagnostic leaked: ${e.message}`);
+  assert.equal(e.phase, undefined);
+  assert.equal(e.origin, "operation");
+  assert.equal(e.diagnosticCode, undefined);
+});
+
+test("rpcError: an untrusted origin is dropped and only validated members are echoed", () => {
+  const e = rpcError(
+    SESSION_ERROR_CODE,
+    {
+      phase: "prepare_download",
+      origin: "SENTINEL_ORIGIN",
+      diagnostic: "download-failure",
+    } as unknown as Parameters<typeof rpcError>[1],
+  );
+  assert.equal(
+    e.message,
+    "Actual session failed [phase=prepare_download diagnostic=download-failure]",
+  );
+  assert.equal(e.origin, undefined);
+  assert.equal(e.phase, "prepare_download");
+  assert.equal(e.diagnosticCode, "download-failure");
 });
