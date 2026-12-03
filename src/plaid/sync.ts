@@ -1,6 +1,7 @@
 import type { RemovedTransaction, Transaction } from "plaid";
 
 import { plaid } from "./client.js";
+import { safePlaidError } from "./errors.js";
 
 export type ItemDelta = {
   added: Transaction[];
@@ -12,19 +13,38 @@ export type ItemDelta = {
 export async function syncItem(args: {
   accessToken: string;
   cursor: string | null;
+  beforeRequest?: () => Promise<void> | void;
 }): Promise<ItemDelta> {
   const added: Transaction[] = [];
   const modified: Transaction[] = [];
   const removed: RemovedTransaction[] = [];
 
+  // Bound the whole pull so a network hang cannot let the transactions_sync
+  // lease expire forever. One deadline (90s) and one AbortSignal per pull;
+  // there is no retry, so a lost lease surfaces as an `unconfirmed_action` skip.
+  const deadline = Date.now() + 90_000;
+  const signal = AbortSignal.timeout(90_000);
+
   let cursor: string | undefined = args.cursor ?? undefined;
   let hasMore = true;
 
   while (hasMore) {
-    const res = await plaid.transactionsSync({
-      access_token: args.accessToken,
-      ...(cursor !== undefined ? { cursor } : {}),
-    });
+    signal.throwIfAborted();
+    if (args.beforeRequest !== undefined) {
+      await args.beforeRequest();
+    }
+    signal.throwIfAborted();
+
+    const res = await plaid.transactionsSync(
+      {
+        access_token: args.accessToken,
+        ...(cursor !== undefined ? { cursor } : {}),
+      },
+      {
+        signal,
+        timeout: Math.max(1, Math.min(90_000, deadline - Date.now())),
+      },
+    );
 
     added.push(...res.data.added);
     modified.push(...res.data.modified);
@@ -45,9 +65,5 @@ export class PlaidItemLoginRequiredError extends Error {
 }
 
 export function classifyPlaidError(err: unknown): string {
-  if (err && typeof err === "object" && "response" in err) {
-    const resp = (err as { response?: { data?: { error_code?: string } } }).response;
-    return resp?.data?.error_code ?? "unknown";
-  }
-  return "unknown";
+  return safePlaidError(err).code ?? "unknown";
 }

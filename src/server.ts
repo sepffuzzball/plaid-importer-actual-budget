@@ -9,6 +9,7 @@ import fastifyStatic from "@fastify/static";
 import fastifyRateLimit from "@fastify/rate-limit";
 
 import { config } from "./config.js";
+import { safeErrSerializer } from "./plaid/errors.js";
 import { runMigrations } from "./db/migrate.js";
 import { initCredentials, seedAdminFromEnv } from "./auth/credentials.js";
 import { registerScheduleRoutes } from "./routes/schedules.js";
@@ -18,6 +19,7 @@ import { registerAuthRoutes } from "./routes/auth.js";
 import { registerLinkRoutes } from "./routes/link.js";
 import { registerProfileRoutes } from "./routes/profiles.js";
 import { registerSyncRoutes } from "./routes/sync.js";
+import { registerProductRoutes } from "./routes/products.js";
 import { registerApiRoutes } from "./routes/api.js";
 import { registerAppRoutes } from "./routes/app.js";
 import { registerBannerRoutes } from "./routes/banners.js";
@@ -41,6 +43,10 @@ export async function build() {
         paths: [
           "req.headers.cookie",
           "req.headers.authorization",
+          "req.headers.PLAID-SECRET",
+          "req.headers.PLAID-CLIENT-ID",
+          "req.headers.plaid-secret",
+          "req.headers.plaid-client-id",
           "req.body.password",
           'res.headers["set-cookie"]',
           "access_token",
@@ -49,6 +55,9 @@ export async function build() {
           "*.password",
         ],
         censor: "[REDACTED]",
+      },
+      serializers: {
+        err: safeErrSerializer,
       },
       ...(config.NODE_ENV === "development"
         ? { transport: { target: "pino-pretty" } }
@@ -88,6 +97,7 @@ export async function build() {
   registerProfileRoutes(app);
   registerScheduleRoutes(app);
   registerSyncRoutes(app);
+  registerProductRoutes(app);
   registerBannerRoutes(app);
   registerApiRoutes(app);
   await registerAppRoutes(app);

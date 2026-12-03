@@ -84,6 +84,40 @@ Copy `.env.example` to `.env` and fill it in (see the env table in
 [README.md](README.md)). At minimum: `APP_URL` (your public HTTPS URL),
 `PLAID_*`, `APP_USER` / `APP_PASSWORD`, `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`.
 
+## Products
+
+Product capabilities are controlled in the app, not by env vars. Migration 0014
+backfills existing connections with a persisted Transactions-only policy so they
+keep exactly their old behavior. After that, a missing or malformed per-connection
+policy fails closed (all products off) - there is no Transactions fallback. Only
+a missing GLOBAL policy seeds the recognized legacy `PLAID_PRODUCTS` env var
+(Transactions-only by default); a malformed stored global policy fails closed (all
+off) rather than falling back. See [PRODUCTS.md](PRODUCTS.md) for the full
+nine-capability matrix and what each one does (and does not do).
+
+- **Two levels of gate**: a **global** admin policy (Settings) and
+  **per-connection** toggles (Connections). A capability is effective only when
+  both allow it, then dependencies are enforced. A new Investments-only
+  connection does **not** require Transactions.
+- **New products are manual/on-demand** (no automatic scheduled fetches).
+  Existing **Transactions schedules are unchanged** but still pass through the
+  per-connection gates.
+
+Operational warnings:
+
+- **Disabling a gate stops calls/sync but does not cancel Plaid subscription
+  charges.** You stop *using* the product; you do not stop being billed for it.
+- **Removing an item ends the Plaid item** and all access through that connection
+  is lost; re-link to get it back.
+- **Paid requests require explicit confirmation**, are subject to per-action
+  cooldowns/rate limits, and an uncertain (timed-out) request becomes
+  `unconfirmed` and must be acknowledged - never auto-retried.
+- **Production approval, institution/account support, and cost are contract- and
+  institution-specific.** The app surfaces these; it does not guarantee them.
+- **This feature is current work, not yet published.** It is live in a
+  deployment only after a commit, a container-image build, and a deploy happen
+  separately.
+
 ## Run
 
 ```bash

@@ -1,31 +1,77 @@
 // Banks linked through Plaid: health at a glance, accounts with the budgets they
 // feed, and the actions that talk to Plaid (link, relink, manage, sync, remove).
-// After an action the page re-reads its data instead of reloading.
+// After an action the page re-reads its data instead of reloading. Each bank
+// also has an expandable Products section (local toggles and manual, paid
+// product reads); every Link flow is finished through its server-side flow.
 
 import { useState, type ReactNode } from "react";
 import { FiEdit2, FiLink, FiPlus, FiRefreshCw } from "react-icons/fi";
-import { api, ApiError, type ConnectionView, type SyncResult } from "../api";
+import { api, ApiError, isCleanupOnly, remainingReports, type ConnectionView, type LinkTokenRequest, type SyncResult, type SyncSkip } from "../api";
 import { EmptyState, Notice, PageIntro, Panel, type Tone } from "../components/layout";
 import { FreshnessChip, Meter, RelTime, Chip } from "../components/marks";
+import { isLegacyOnly, legacyFlags, linkTokenBody, LinkOptions, normalizeFlags, planLink, ProductControls } from "../components/ProductControls";
 import { ConfirmButton, IconButton, Row } from "../components/Row";
 import { errorText } from "../errors";
 import { useI18n } from "../i18n";
-import { openLink } from "../plaid";
+import { runLinkFlow } from "../plaid";
 import { useShell } from "../shell";
 import { useData } from "../useData";
 
 type Message = { tone: Tone; text: string };
 
+/**
+ * How a skipped connection reads after a manual sync. A connection with
+ * Transactions turned off is not throttled, and neither is shown as synced.
+ * Older servers send no reason: that was always the sync limit.
+ */
+export function skipMessage(s: SyncSkip): { tone: Tone; key: string; vars: Record<string, number> } {
+  const minutes = typeof s.retryAfterMinutes === "number" && s.retryAfterMinutes > 0 ? s.retryAfterMinutes : null;
+  switch (s.reason) {
+    case "product_disabled":
+      return { tone: "info", key: "sync.skip.productDisabled", vars: {} };
+    case "busy":
+      return { tone: "warn", key: "sync.skip.busy", vars: {} };
+    case "unconfirmed_action":
+      return { tone: "warn", key: "sync.skip.unconfirmed", vars: {} };
+    default:
+      return minutes !== null ? { tone: "warn", key: "home.connSkipped", vars: { minutes } } : { tone: "warn", key: "sync.skip.rateLimited", vars: {} };
+  }
+}
+
+/** Per-bank notes for a sync: skipped banks get their reason only, never an "imported 0". */
+export function syncNotes(r: Pick<SyncResult, "synced" | "skipped">): Record<string, { tone: Tone; key: string; vars: Record<string, number> }[]> {
+  const notes: Record<string, { tone: Tone; key: string; vars: Record<string, number> }[]> = {};
+  const skipped = new Set(r.skipped.map((s) => s.itemId));
+  for (const s of r.synced) if (!skipped.has(s.itemId)) notes[s.itemId] = [{ tone: "ok", key: "home.connImported", vars: { count: s.imported } }];
+  for (const s of r.skipped) (notes[s.itemId] ??= []).push(skipMessage(s));
+  return notes;
+}
+
+/** The warning after a disconnect that left asset reports at Plaid, or null. */
+export function removalWarning(res: unknown): { count: number } | null {
+  const count = remainingReports(res).length;
+  return count > 0 ? { count } : null;
+}
+
 export function Connections() {
   const { t, num, dateTime } = useI18n();
   const { refreshBanners } = useShell();
   const { data, error, reload } = useData(api.connections);
+  // Product availability is a local read; without it, linking falls back to Transactions only.
+  const products = useData(api.productsConfig);
+  const productConfig = products.data;
+  const [linkOptions, setLinkOptions] = useState(false);
+  /** Bumped when a connection itself changes, so older product answers are dropped. */
+  const [linkVersion, setLinkVersion] = useState(0);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState<string | null>(null);
   const [page, setPage] = useState<Message | null>(null);
   const [perBank, setPerBank] = useState<Record<string, Message[]>>({});
 
-  const items = data?.items ?? [];
+  const all = data?.items ?? [];
+  // Removed banks are listed only while they hold retained reports: cleanup is all they offer.
+  const items = all.filter((i) => !isCleanupOnly(i));
+  const cleanup = all.filter((i) => isCleanupOnly(i));
   const syncable = items.flatMap((i) => i.accounts.filter((a) => a.accessStatus !== "deselected").map((a) => a.plaidAccountId));
   const allPicked = syncable.length > 0 && syncable.every((id) => picked.has(id));
   const setMany = (ids: string[], on: boolean) =>
@@ -54,8 +100,8 @@ export function Connections() {
 
   const showSync = (r: SyncResult) => {
     const msgs: Record<string, Message[]> = {};
-    for (const s of r.synced) msgs[s.itemId] = [{ tone: "ok", text: t("home.connImported", { count: num(s.imported) }) }];
-    for (const s of r.skipped) (msgs[s.itemId] ??= []).push({ tone: "warn", text: t("home.connSkipped", { minutes: s.retryAfterMinutes }) });
+    for (const [itemId, notes] of Object.entries(syncNotes(r)))
+      msgs[itemId] = notes.map((n) => ({ tone: n.tone, text: t(n.key, n.key === "home.connImported" ? { count: num(n.vars.count ?? 0) } : n.vars) }));
     setPerBank(msgs);
     setPage(r.status === "success" ? { tone: "ok", text: t("connections.syncDone", { count: num(r.totalImported) }) } : { tone: "error", text: t("connections.syncFailed", { count: num(r.totalImported) }) });
   };
@@ -71,28 +117,48 @@ export function Connections() {
     });
   };
 
-  const link = () =>
+  /** Opens Link for a new connection; the server finishes it as the flow it issued. */
+  const startLink = (body: LinkTokenRequest) =>
     act("link", async () => {
-      const token = await openLink((await api.linkToken()).link_token);
-      if (token) await api.exchange(token);
+      if (await runLinkFlow(await api.linkToken(body))) setLinkOptions(false);
+      setLinkVersion((v) => v + 1);
     });
+  /** Only Transactions available (or no product settings): the one-click link, as before. */
+  const link = () => {
+    if (!productConfig || isLegacyOnly(normalizeFlags(productConfig.globalEnabled))) {
+      void startLink(linkTokenBody(planLink("transactions", [], legacyFlags()), { costAcknowledged: false }));
+      return;
+    }
+    setPage(null);
+    setLinkOptions(true);
+  };
+  // Relink and account selection: the stored flow tells the server what to do on completion.
   const relink = (item: ConnectionView) =>
     act(`relink:${item.id}`, async () => {
-      if (await openLink((await api.updateToken(item.id)).link_token)) await api.markActive(item.id);
+      await runLinkFlow(await api.updateToken(item.id), { itemId: item.id });
+      setLinkVersion((v) => v + 1);
     });
   const manage = (item: ConnectionView) =>
     act(`manage:${item.id}`, async () => {
-      if (await openLink((await api.accountSelectToken(item.id)).link_token)) await api.refreshAccounts(item.id);
+      await runLinkFlow(await api.accountSelectToken(item.id), { itemId: item.id });
+      setLinkVersion((v) => v + 1);
+    });
+  const remove = (item: ConnectionView, name: string) =>
+    act(`remove:${item.id}`, async () => {
+      const res = await api.removeItem(item.id);
+      setLinkVersion((v) => v + 1);
+      const warning = removalWarning(res);
+      if (warning) setPage({ tone: "warn", text: t("products.remove.reportsLeft", { count: num(warning.count), institution: name }) });
     });
 
   const linkButton = (primary: boolean): ReactNode =>
     primary ? (
-      <button type="button" className="primary" onClick={() => void link()} disabled={busy !== null}>
+      <button type="button" className="primary" onClick={() => link()} disabled={busy !== null}>
         <FiLink aria-hidden="true" />
         {t("home.linkAccount")}
       </button>
     ) : (
-      <IconButton label={t("home.linkAnother")} onClick={() => void link()} disabled={busy !== null}>
+      <IconButton label={t("home.linkAnother")} onClick={() => link()} disabled={busy !== null}>
         <FiPlus aria-hidden="true" />
       </IconButton>
     );
@@ -126,6 +192,30 @@ export function Connections() {
         </Notice>
       )}
       {busy === "sync" && <Notice>{t("home.syncing")}</Notice>}
+      {linkOptions && productConfig && (
+        <LinkOptions config={productConfig} disabled={busy !== null} onStart={(body) => void startLink(body)} onCancel={() => setLinkOptions(false)} />
+      )}
+
+      {productConfig && cleanup.length > 0 && (
+        <div className="stack">
+          {cleanup.map((item) => {
+            const name = item.institutionName ?? t("health.unknownBank");
+            return (
+              <Panel key={item.id} title={name} description={t("products.cleanup.help")} meta={<Chip tone="warn">{t("products.cleanup.removed")}</Chip>}>
+                <ProductControls
+                  itemId={item.id}
+                  itemName={name}
+                  cleanupOnly
+                  onCleared={() => void reload()}
+                  config={productConfig}
+                  version={linkVersion}
+                  disabled={busy !== null}
+                />
+              </Panel>
+            );
+          })}
+        </div>
+      )}
 
       {data && items.length === 0 && (
         <EmptyState title={t("home.noBanks")} description={t("connections.emptyHelp")}>
@@ -179,7 +269,7 @@ export function Connections() {
                         label={`${t("home.remove")}: ${name}`}
                         question={t("home.removeConfirm", { institution: name })}
                         disabled={busy !== null}
-                        onConfirm={() => void act(`remove:${item.id}`, () => api.removeItem(item.id).then(() => {}))}
+                        onConfirm={() => void remove(item, name)}
                       />
                     </span>
                   </>
@@ -244,6 +334,16 @@ export function Connections() {
                     );
                   })}
                 </ul>
+                {productConfig && (
+                  <ProductControls
+                    itemId={item.id}
+                    itemName={name}
+                    cleanupOnly={false}
+                    config={productConfig}
+                    version={linkVersion}
+                    disabled={busy !== null}
+                  />
+                )}
                 {(perBank[item.id] ?? []).map((m, i) => (
                   <Notice key={i} tone={m.tone}>
                     {m.text}

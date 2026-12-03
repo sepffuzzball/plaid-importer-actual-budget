@@ -6,6 +6,7 @@ import * as actual from "@actual-app/api";
 import { config } from "../config.js";
 import { decrypt } from "../crypto/tokens.js";
 import { canonicalServerUrl } from "./serverUrl.js";
+import { runIsolatedActualSession } from "./session.js";
 import type { ProfileRow } from "../db/queries.js";
 
 export type ActualApi = typeof actual;
@@ -22,6 +23,24 @@ export type ActualConnection = {
 };
 
 let inFlight = false;
+
+// A session whose cache dir / worker could not be cleaned up poisons the
+// singleton: every subsequent withActual / listBudgets call is refused until the
+// process restarts. This is a client-owned flag; there is no way to reset it
+// over HTTP.
+let sessionPoisoned = false;
+
+export function poisonActualSession(): void {
+  sessionPoisoned = true;
+}
+
+function assertSessionHealthy(): void {
+  if (sessionPoisoned) {
+    const err = new Error("Actual session cleanup failed; restart required.");
+    (err as { code?: string }).code = "actual_session_cleanup_failed";
+    throw err;
+  }
+}
 
 export function profileCacheDir(profileId: number): string {
   return path.join(config.ACTUAL_CACHE_DIR, String(profileId));
@@ -68,6 +87,19 @@ export function buildInitOptions(
 
 export type BudgetSummary = { syncId: string; name: string; hasKey: boolean };
 
+/** Teardown for the injected-fake branch: close the budget via the send-capable
+ *  handle returned by `init` when available, otherwise fall back to `shutdown`.
+ *  The host never calls the SDK `shutdown()` (which implies a sync) on the real
+ *  path; this fallback only exists for a test fake that returns no handle. */
+async function closeApiTeardown(lib: unknown, api: ActualApi): Promise<void> {
+  const handle = lib as { send?: (name: string, args?: unknown) => Promise<unknown> } | null;
+  if (handle && typeof handle.send === "function") {
+    await handle.send("close-budget");
+    return;
+  }
+  if (typeof api.shutdown === "function") await api.shutdown();
+}
+
 /**
  * List the budgets available on an Actual server (name + Sync ID). Only needs
  * server auth — no budget download. Used to offer a budget dropdown when
@@ -82,13 +114,15 @@ export async function listBudgets(
   },
   api: ActualApi = actual,
 ): Promise<BudgetSummary[]> {
+  assertSessionHealthy();
   if (inFlight) {
     throw new Error("Actual client busy — try again in a moment.");
   }
   inFlight = true;
   fs.mkdirSync(conn.cacheDir, { recursive: true });
+  let lib: unknown;
   try {
-    await api.init(buildInitOptions(conn, conn.cacheDir));
+    lib = await api.init(buildInitOptions(conn, conn.cacheDir));
     // Actual's "Sync ID" (what downloadBudget matches on) is the budget's
     // groupId, NOT cloudFileId. See @actual-app/api downloadBudget:
     //   (await getBudgets()).find((b) => b.groupId === syncId)
@@ -102,7 +136,7 @@ export async function listBudgets(
       .map((f) => ({ syncId: f.groupId, name: f.name ?? f.groupId, hasKey: Boolean(f.hasKey) }));
   } finally {
     try {
-      await api.shutdown();
+      await closeApiTeardown(lib, api);
     } catch {
       // non-fatal
     }
@@ -117,15 +151,24 @@ export async function listBudgets(
 
 /**
  * Run `fn` against an initialized Actual client for a specific profile's budget.
- * The local cache dir holds a *plaintext* copy of the budget while this runs, so
- * it is wiped afterward to minimize at-rest exposure on shared hosts. Because
- * `@actual-app/api` is a process singleton, calls are serialized via `inFlight`.
+ *
+ * In production (`api === actual`) the run is isolated in two worker lifetimes
+ * (a staging worker that downloads and fences the transport, then a commit
+ * worker that reopens the cached budget and uploads only after `beforeSync`
+ * approves). An injected fake API (used by tests) runs the previous in-process
+ * sequential path so the call signature is fully preserved.
  */
 export async function withActual<T>(
   conn: ActualConnection,
   fn: (api: ActualApi) => Promise<T>,
   api: ActualApi = actual,
+  /** Runs immediately before the terminal `api.sync()`. A thrown error
+   *  (e.g. a Transactions-disable gatehook) aborts the sync write and the
+   *  returned value is discarded, so an in-flight disable detected at the last
+   *  moment cannot advance a watermark that was cleared by `fn`. */
+  beforeSync?: () => void | Promise<void>,
 ): Promise<T> {
+  assertSessionHealthy();
   if (inFlight) {
     throw new Error(
       "Actual client busy — another sync is in progress. Try again in a moment.",
@@ -133,33 +176,44 @@ export async function withActual<T>(
   }
   inFlight = true;
 
-  fs.mkdirSync(conn.cacheDir, { recursive: true });
-
   try {
-    await api.init(buildInitOptions(conn, conn.cacheDir));
-
-    if (conn.encryptionPassword && conn.encryptionPassword.length > 0) {
-      await api.downloadBudget(conn.budgetId, { password: conn.encryptionPassword });
-    } else {
-      await api.downloadBudget(conn.budgetId);
+    if (api === actual) {
+      return await runIsolatedActualSession(conn, fn, beforeSync);
     }
 
-    const result = await fn(api);
+    // Injected fake API: preserve the previous in-process behavior so tests can
+    // drive the call sequence. A send-capable handle is teardown via close-budget.
+    fs.mkdirSync(conn.cacheDir, { recursive: true });
+    let lib: unknown;
+    try {
+      lib = await api.init(buildInitOptions(conn, conn.cacheDir));
 
-    await api.sync();
-    return result;
+      if (conn.encryptionPassword && conn.encryptionPassword.length > 0) {
+        await api.downloadBudget(conn.budgetId, { password: conn.encryptionPassword });
+      } else {
+        await api.downloadBudget(conn.budgetId);
+      }
+
+      const result = await fn(api);
+
+      if (beforeSync !== undefined) await beforeSync();
+
+      await api.sync();
+      return result;
+    } finally {
+      try {
+        await closeApiTeardown(lib, api);
+      } catch {
+        // teardown errors are non-fatal; we're tearing down anyway
+      }
+      // Wipe the plaintext budget cache so it does not persist between syncs.
+      try {
+        fs.rmSync(conn.cacheDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
   } finally {
-    try {
-      await api.shutdown();
-    } catch {
-      // shutdown errors are non-fatal; we're tearing down anyway
-    }
-    // Wipe the plaintext budget cache so it does not persist between syncs.
-    try {
-      fs.rmSync(conn.cacheDir, { recursive: true, force: true });
-    } catch {
-      // best-effort cleanup
-    }
     inFlight = false;
   }
 }

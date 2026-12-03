@@ -27,12 +27,20 @@ export type ConnectionView = {
   freshness: Freshness;
   rateLimit: RateLimitUsage | null;
   accounts: ConnectionAccountView[];
+  /**
+   * True only for a removed bank that still owns retained asset reports. The
+   * bank is gone except for those reports; it exposes no accounts and cannot be
+   * reactivated by a sync, it exists purely so the owner can clean up its
+   * retained report tokens. Optional so legacy clients that do not know the
+   * field keep working.
+   */
+  cleanupOnly?: boolean;
 };
 
 export type ConnectionsView = { items: ConnectionView[] };
 
 export function connectionsFor(userId: number, now: number): ConnectionsView {
-  const items = plaidItems.listByOwner(userId);
+  const items = plaidItems.listByOwnerWithReportCleanup(userId);
   const accounts = plaidAccounts.listByOwnerAll(userId);
   const limit = effectiveSyncLimit();
   const windowStart = limit ? now - limit.windowHours * 3_600_000 : now;
@@ -42,25 +50,33 @@ export function connectionsFor(userId: number, now: number): ConnectionsView {
   const ownProfiles = new Set(profiles.listByOwner(userId).map((p) => p.id));
 
   return {
-    items: items.map((item) => ({
-      id: item.id,
-      institutionName: item.institution_name,
-      status: item.status,
-      lastSyncedAt: item.last_synced_at,
-      freshness: freshness(item, now),
-      rateLimit: limit
-        ? rateLimitUsage(
-            syncRuns.countPullsForItemSince(item.id, windowStart),
-            syncRuns.oldestPullForItemSince(item.id, windowStart),
-            limit,
-            now,
-          )
-        : null,
-      accounts: accountsForItem(accounts, item).map((a) => ({
-        ...toAccountView(a),
-        budgets: profileAccountMappings.listByPlaidAccount(a.plaid_account_id).filter((m) => ownProfiles.has(m.profile_id)).length,
-        imported30: imported.get(a.plaid_account_id) ?? 0,
-      })),
-    })),
+    items: items.map((item) => {
+      // A removed item is listed only because it still owns retained asset
+      // reports; it exposes no accounts and exists for cleanup alone.
+      const removed = item.status === "removed";
+      return {
+        id: item.id,
+        institutionName: item.institution_name,
+        status: item.status,
+        lastSyncedAt: item.last_synced_at,
+        freshness: freshness(item, now),
+        rateLimit: limit
+          ? rateLimitUsage(
+              syncRuns.countPullsForItemSince(item.id, windowStart),
+              syncRuns.oldestPullForItemSince(item.id, windowStart),
+              limit,
+              now,
+            )
+          : null,
+        ...(removed ? { cleanupOnly: true } : {}),
+        accounts: removed
+          ? []
+          : accountsForItem(accounts, item).map((a) => ({
+              ...toAccountView(a),
+              budgets: profileAccountMappings.listByPlaidAccount(a.plaid_account_id).filter((m) => ownProfiles.has(m.profile_id)).length,
+              imported30: imported.get(a.plaid_account_id) ?? 0,
+            })),
+      };
+    }),
   };
 }

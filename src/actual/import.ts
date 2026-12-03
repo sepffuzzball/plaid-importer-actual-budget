@@ -41,10 +41,13 @@ export async function importBatch(
   api: ActualApi,
   actualAccountId: string,
   plaidTxns: PlaidTxn[],
+  beforeBatch?: () => Promise<void> | void,
 ): Promise<ImportOutcome> {
   if (plaidTxns.length === 0) {
     return { errors: [], added: [], updated: [] };
   }
+  // Gate BEFORE the batch write so a mid-drain disable aborts this item's plan.
+  if (beforeBatch !== undefined) await beforeBatch();
   const mapped = plaidTxns.map((t) => mapTransaction(t, actualAccountId));
   const result = (await api.importTransactions(actualAccountId, mapped)) as ImportOutcome;
   return result;
