@@ -5,6 +5,7 @@ import { Worker } from "node:worker_threads";
 
 import { buildInitOptions, poisonActualSession } from "./client.js";
 import type { ActualApi, ActualConnection } from "./client.js";
+import type { LocalBudgetIdentity } from "./sessionWorker.js";
 
 export const SESSION_ERROR_CODE = "actual_session_failed";
 export const CLEANUP_ERROR_CODE = "actual_session_cleanup_failed";
@@ -36,7 +37,8 @@ export type FailurePhase =
   | "staging_close"
   | "commit_init"
   | "commit_metadata"
-  | "commit_download"
+  | "commit_key"
+  | "commit_load"
   | "commit_sync"
   | "commit_close";
 
@@ -70,7 +72,8 @@ export type WorkerDiagnosticCode =
   | "token-expired"
   | "invalid-password"
   | "budget-not-found"
-  | "aborted";
+  | "aborted"
+  | "metadata_not_ready";
 
 /** Optional diagnostics attached to an error response. */
 export type WorkerFailureDiagnostics = {
@@ -89,7 +92,8 @@ const VALID_FAILURE_PHASES: ReadonlySet<string> = new Set<FailurePhase>([
   "staging_close",
   "commit_init",
   "commit_metadata",
-  "commit_download",
+  "commit_key",
+  "commit_load",
   "commit_sync",
   "commit_close",
 ]);
@@ -121,6 +125,7 @@ export const VALID_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set<WorkerDiagnos
   "invalid-password",
   "budget-not-found",
   "aborted",
+  "metadata_not_ready",
 ]);
 
 export type SessionWorkerError = Error & {
@@ -146,10 +151,15 @@ export type SessionWorkerData = {
   sessionDir: string;
   /** Commit only: the exact local budget id resolved during staging. */
   localBudgetId?: string;
+  /** Commit only: the local budget identity snapshot resolved during staging
+   *  (host-only internal; may carry cloud/key ids, never interpolated into an
+   *  error message or log). Always set in production. */
+  expectedLocalBudget?: LocalBudgetIdentity;
 };
 
 export type ReadyInfo = {
   localBudgetId: string;
+  localBudgetIdentity: LocalBudgetIdentity;
   fetchStats: SessionFetchStats;
 };
 
@@ -268,7 +278,7 @@ type PendingRequest = {
 };
 
 type WorkerMessage =
-  | { kind: "ready"; localBudgetId: string; fetchStats: SessionFetchStats }
+  | { kind: "ready"; localBudgetId: string; localBudgetIdentity: LocalBudgetIdentity; fetchStats: SessionFetchStats }
   | { kind: "commit-ok" }
   | { kind: "commit-error"; code: string; phase?: FailurePhase; origin?: FailureOrigin; diagnostic?: WorkerDiagnosticCode }
   | { kind: "ok"; id: number; value: unknown }
@@ -474,8 +484,23 @@ export class SessionWorkerClient {
           this.failAll(rpcError(SESSION_ERROR_CODE));
           return;
         }
+        if (
+          !m.localBudgetIdentity ||
+          typeof m.localBudgetIdentity !== "object" ||
+          typeof m.localBudgetIdentity.id !== "string" ||
+          m.localBudgetIdentity.id.length === 0 ||
+          typeof m.localBudgetIdentity.groupId !== "string" ||
+          m.localBudgetIdentity.groupId.length === 0
+        ) {
+          this.failAll(rpcError(SESSION_ERROR_CODE));
+          return;
+        }
         this._readyStats = m.fetchStats;
-        this.readyResolve({ localBudgetId: m.localBudgetId, fetchStats: m.fetchStats });
+        this.readyResolve({
+          localBudgetId: m.localBudgetId,
+          localBudgetIdentity: m.localBudgetIdentity,
+          fetchStats: m.fetchStats,
+        });
         return;
       }
       case "commit-ok": {
@@ -621,8 +646,9 @@ export function buildCommitData(
   conn: ActualConnection,
   sessionDir: string,
   localBudgetId: string,
+  expectedIdentity?: LocalBudgetIdentity,
 ): SessionWorkerData {
-  return {
+  const data: SessionWorkerData = {
     role: "commit",
     initOptions: buildInitOptions(conn, sessionDir),
     budgetId: conn.budgetId,
@@ -630,6 +656,8 @@ export function buildCommitData(
     sessionDir,
     localBudgetId,
   };
+  if (expectedIdentity !== undefined) data.expectedLocalBudget = expectedIdentity;
+  return data;
 }
 
 /** The 5 typed RPC wrappers the in-session `fn` is allowed to call. */
@@ -662,10 +690,12 @@ export function buildSessionApi(client: SessionWorkerClient): ActualApi {
  *    so an in-flight auto-sync timer cannot cross into the commit.
  *  - HOST GUARD (`beforeSync`): if it throws, no commit worker is launched and
  *    the cached run is wiped; the primary error identity is preserved.
- *  - COMMIT worker: a NEW instance that verifies the local cache still holds the
- *    exact local id AND group, then calls the cached downloadBudget + public
- *    `sync()` + close-budget + ack. Any failure (or worker crash/timeout) means
- *    no ack, so the host throws and the journal is retained.
+ *  - COMMIT worker: a NEW instance that resolves the local budget identity,
+ *    revalidates the E2EE key, reopens the exact local cache, re-checks the
+ *    loaded prefs (so a changed/removed metadata entry cannot trigger a silent
+ *    remote re-download), then calls the public `sync()` + close-budget + ack.
+ *    Any failure (or worker crash/timeout) means no ack, so the host throws and
+ *    the journal is retained. No `actual.downloadBudget` is used in commit.
  *
  * No SDK `shutdown()` (which implies a sync) is ever called; `close-budget` is
  * used instead. This is an SDK-specific transport fence, not a network sandbox.
@@ -707,7 +737,7 @@ export async function runIsolatedActualSession<T>(
 
     if (beforeSync !== undefined) await beforeSync();
 
-    commit = spawnSessionWorker(buildCommitData(conn, sessionDir, ready.localBudgetId));
+    commit = spawnSessionWorker(buildCommitData(conn, sessionDir, ready.localBudgetId, ready.localBudgetIdentity));
     await commit.waitCommit();
     // Await the commit worker's actual exit BEFORE declaring success and wiping,
     // so its SQLite writes are durable and no live thread is orphaned. A

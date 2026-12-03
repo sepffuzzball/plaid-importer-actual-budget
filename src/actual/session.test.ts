@@ -49,7 +49,11 @@ const {
   fenceError,
   abortForFence,
   workerDiagnosticCodes,
+  resolveLocalBudget,
+  classifyKeyTestResult,
+  isCommitSnapshotUpload,
 } = await import("./sessionWorker.js");
+import type { LocalBudgetIdentity } from "./sessionWorker.js";
 
 const DEFAULT_DB = path.resolve("node_modules/@actual-app/api/dist/default-db.sqlite");
 const LOCAL_BUDGET_ID = "Default-Test-Db";
@@ -97,16 +101,33 @@ function makeConn(
   serverUrl: string,
   budgetId: string,
   cacheDir: string,
-  opts: { encryptionPassword?: string | null } = {},
+  opts: {
+    encryptionPassword?: string | null;
+    authMethod?: "password" | "apikey";
+    credential?: string;
+  } = {},
 ): ActualConnection {
   return {
     serverUrl,
-    authMethod: "password",
-    credential: "x",
+    authMethod: opts.authMethod ?? "password",
+    credential: opts.credential ?? "x",
     budgetId,
     encryptionPassword: opts.encryptionPassword === undefined ? "x" : opts.encryptionPassword,
     cacheDir,
   };
+}
+
+/** Write a local budget dir with a db.sqlite copy and a custom metadata.json. */
+function writeBudgetMetadata(
+  sessionDir: string,
+  id: string,
+  meta: Record<string, unknown>,
+): string {
+  const bdir = path.join(sessionDir, id);
+  fs.mkdirSync(bdir, { recursive: true });
+  fs.copyFileSync(DEFAULT_DB, path.join(bdir, "db.sqlite"));
+  fs.writeFileSync(path.join(bdir, "metadata.json"), JSON.stringify(meta));
+  return bdir;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -197,6 +218,8 @@ type BudgetServer = {
   messagesSeen: () => number;
   /** Count of /sync/sync HTTP requests received. */
   syncPosts: () => number;
+  /** Count of full-budget snapshot uploads (`POST /sync/upload-user-file`) received. */
+  uploadUserFilePosts: () => number;
   /** True if any uploaded CRDT envelope was encrypted (E2EE budget). */
   sawEncryptedMessages: () => boolean;
   /** True if an uploaded transactions row carries `financial_id` === id. */
@@ -218,6 +241,11 @@ type ServerOpts = {
   syncDestroy?: boolean;
   /** Destroy the socket on /sync/download-user-file (download failure). */
   downloadDestroy?: boolean;
+  /** Run synchronously when the SDK calls /sync/user-get-key (used to rewrite
+   *  the local metadata.json between the commit's identity validation and its
+   *  budget load, proving a post-validation change cannot cause a fresh remote
+   *  download or a sync). */
+  onUserGetKey?: () => void | Promise<void>;
 };
 
 /**
@@ -234,6 +262,7 @@ async function startBudgetServer(budgetId: string, opts: ServerOpts = {}): Promi
   const uploadedRows: Array<{ dataset: string; column: string; value: string }> = [];
   let syncMessageCount = 0;
   let syncPosts = 0;
+  let uploadUserFilePosts = 0;
   let sawEncrypted = false;
   let heldResponse: (() => void) | null = null;
   let firstSyncHeld = false;
@@ -336,6 +365,22 @@ async function startBudgetServer(budgetId: string, opts: ServerOpts = {}): Promi
       req.on("end", () => json(200, { status: "ok", data: { token: "mock-token" } }));
       return;
     }
+    if (req.method === "GET" && u.pathname === "/account/validate") {
+      // API-key ("sessionToken") init path: the SDK validates the token against
+      // /account/validate. Password mode never hits this endpoint.
+      json(200, {
+        status: "ok",
+        data: {
+          userName: "test",
+          userId: "u1",
+          displayName: "test",
+          permission: "full",
+          loginMethod: "apikey",
+          prefs: {},
+        },
+      });
+      return;
+    }
     if (req.method === "GET" && u.pathname === "/sync/list-user-files") {
       const file: Record<string, unknown> = { fileId: "f-budget", groupId: budgetId, name: "Test" };
       if (opts.encrypted) file.encryptKeyId = keyId;
@@ -360,6 +405,7 @@ async function startBudgetServer(budgetId: string, opts: ServerOpts = {}): Promi
       return;
     }
     if (req.method === "POST" && u.pathname === "/sync/user-get-key") {
+      opts.onUserGetKey?.();
       req.resume();
       req.on("end", () => json(200, { status: "ok", data: { id: keyId, salt, test: keyTestMessage } }));
       return;
@@ -393,6 +439,23 @@ async function startBudgetServer(budgetId: string, opts: ServerOpts = {}): Promi
       });
       return;
     }
+    if (req.method === "POST" && u.pathname === "/sync/upload-user-file") {
+      // Full-budget snapshot upload. The commit worker's transport shim denies this
+      // BEFORE it dispatches, so normally no request arrives; this handler just
+      // counts any that slip through (e.g. the STAGING prepare path before the
+      // fence closes) and acknowledges them so the SDK's `upload()` registry is
+      // not left hanging.
+      uploadUserFilePosts += 1;
+      req.resume();
+      req.on("end", () => {
+        // The real Actual `/upload-user-file` acknowledges a full snapshot at the
+        // TOP level: `{ status: "ok", groupId }`. The SDK's `upload()` reads
+        // `res.groupId` (and `res.status`) directly, so the group id must NOT be
+        // nested under `data`.
+        json(200, { status: "ok", groupId: budgetId });
+      });
+      return;
+    }
     res.writeHead(404);
     res.end("not-found");
   });
@@ -414,6 +477,7 @@ async function startBudgetServer(budgetId: string, opts: ServerOpts = {}): Promi
     requestLog,
     messagesSeen: () => syncMessageCount,
     syncPosts: () => syncPosts,
+    uploadUserFilePosts: () => uploadUserFilePosts,
     sawEncryptedMessages: () => sawEncrypted,
     hasFinancialId: (id) =>
       uploadedRows.some((r) => r.dataset === "transactions" && r.column === "financial_id" && strip(r.value) === id),
@@ -720,8 +784,10 @@ test("commit worker: rejects when the cached local budget is missing", async (t)
 
   await assert.rejects(
     () => client.waitCommit(),
-    (e: { code?: string }) => e.code === "actual_session_failed",
-    "missing local metadata must fail the commit barrier, never silently re-download",
+    (e: { code?: string; message?: string }) =>
+      e.code === "actual_session_failed" &&
+      e.message!.includes("diagnostic=metadata_not_ready"),
+    "missing local metadata must fail the commit barrier with the metadata_not_ready diagnostic, never silently re-download",
   );
 });
 
@@ -812,7 +878,7 @@ test("commit worker: a sync network failure yields no ack", async (t) => {
       (e.code === "network-failure" || e.code === "actual_session_failed") &&
       // The rejection must carry a meaningful commit stage and origin, without
       // weakening the existing code-based assertion above.
-      e.message!.includes("phase=commit_download") &&
+      e.message!.includes("phase=commit_sync") &&
       e.message!.includes("origin=operation") &&
       e.message!.includes("diagnostic=network-failure"),
     "a commit sync network failure must reject and never ack, with a meaningful commit phase",
@@ -844,10 +910,10 @@ test("commit worker: a partial HTTP 200 protocol error yields no ack", async (t)
     () => client.waitCommit(),
     (e: { code?: string; message?: string }) =>
       e.code === "actual_session_failed" &&
-      // The malformed-200 failure surfaces during the commit's reopen/sync
-      // (downloadBudget), so the message must pinpoint the commit stage without
+      // The malformed-200 failure surfaces during the commit's explicit public sync
+      // (actual.sync), so the message must pinpoint the commit stage without
       // loosening the reject.
-      e.message!.includes("phase=commit_download") &&
+      e.message!.includes("phase=commit_sync") &&
       e.message!.includes("origin=operation"),
     "a malformed 200 sync body must fail the commit and yield no ack, with a meaningful commit phase",
   );
@@ -1298,4 +1364,630 @@ test("rpcError: an untrusted origin is dropped and only validated members are ec
   assert.equal(e.origin, undefined);
   assert.equal(e.phase, "prepare_download");
   assert.equal(e.diagnosticCode, "download-failure");
+});
+
+// ---------------------------------------------------------------------------
+// resolveLocalBudget: bounded LOCAL read-visibility barrier.
+//
+// The SDK's get-budgets handler reads non-atomic metadata.json and temporarily
+// omits a budget while a fire-and-forget savePrefs write is in flight.
+// resolveLocalBudget re-enumerates LOCALLY (bounded) until a single exact
+// identity appears, and fails IMMEDIATELY (never retried) on any non-recoverable
+// condition. These are deterministic, SDK-free unit tests that inject a fake
+// `send` so the read count, stall batching, and failure behaviour can be
+// asserted exactly. Production code is never loosened by these tests.
+// ---------------------------------------------------------------------------
+
+/** A fake `send` that replays a list of results, recording every method call.
+ *  Repeating the last result makes an empty/single-result list behave as a
+ *  persistent response. Passing an `Error` rejects that read. */
+function fakeSendBudget(...results: Array<unknown | Error>) {
+  const calls: Array<{ name: string; args?: unknown }> = [];
+  let i = 0;
+  const send = async (name: string, args?: unknown): Promise<unknown> => {
+    calls.push({ name, args });
+    const r = results[Math.min(i, results.length - 1)];
+    i += 1;
+    if (r instanceof Error) throw r;
+    return r;
+  };
+  return { send, calls };
+}
+
+test("resolveLocalBudget: retries a zero-match enumeration until the identity appears", async () => {
+  const row = { id: "b1", groupId: "g1", cloudFileId: "c1", name: "B" };
+  const { send, calls } = fakeSendBudget([], [row]);
+  const identity = await resolveLocalBudget(send, "g1", undefined, { timeoutMs: 500, intervalMs: 5 });
+  assert.deepEqual(identity, { id: "b1", groupId: "g1", cloudFileId: "c1" });
+  assert.equal(calls.length, 2, "the barrier must re-read after a zero-match snapshot");
+  assert.ok(
+    calls.every((c) => c.name === "get-budgets"),
+    "the barrier must only ever call get-budgets (no provider/RPC in the retry)",
+  );
+});
+
+test("resolveLocalBudget: persistent zero matches fails bounded with metadata_not_ready", async () => {
+  const { send, calls } = fakeSendBudget([]);
+  let rejection: unknown;
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", undefined, { timeoutMs: 100, intervalMs: 10 }),
+    (e: unknown) => {
+      rejection = e;
+      return true;
+    },
+  );
+  const err = rejection as { code?: string; reason?: string };
+  assert.equal(err.code, "actual_session_failed", "the public code must stay unchanged");
+  assert.equal(err.reason, "metadata_not_ready", "the static diagnostic code must be attached");
+  assert.ok(calls.length >= 1 && calls.length <= 21, `read count must be bounded (got ${calls.length})`);
+});
+
+test("resolveLocalBudget: a stalled get-budgets read is bounded by the deadline", async () => {
+  const calls: string[] = [];
+  // A send that never settles: the SDK handler is wedged.
+  const send = async (name: string): Promise<unknown> => {
+    calls.push(name);
+    return new Promise<unknown>(() => {});
+  };
+  let rejection: unknown;
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", undefined, { timeoutMs: 50, intervalMs: 10 }),
+    (e: unknown) => {
+      rejection = e;
+      return true;
+    },
+  );
+  assert.equal((rejection as { code?: string }).code, "actual_session_failed");
+  assert.equal((rejection as { reason?: string }).reason, "metadata_not_ready");
+  assert.equal(calls.length, 1, "a stalled read must be bounded, not awaited forever");
+});
+
+test("resolveLocalBudget: duplicate group ids fail immediately (never retried)", async () => {
+  const row1 = { id: "a", groupId: "g1" };
+  const row2 = { id: "b", groupId: "g1" };
+  // A single array whose matching rows share a group with TWO distinct ids: this
+  // is a genuine duplicate (not two separate snapshots), so the barrier must fail
+  // on the FIRST read and never retry (the SDK would pick an arbitrary one).
+  const { send, calls } = fakeSendBudget([row1, row2]);
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", "a", { timeoutMs: 500, intervalMs: 5 }),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+  );
+  assert.equal(calls.length, 1, "a duplicate group is a permanent condition; no retry");
+});
+
+test("resolveLocalBudget: an expected-id mismatch fails immediately", async () => {
+  const { send, calls } = fakeSendBudget([{ id: "other", groupId: "g1" }]);
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", "expected", { timeoutMs: 500, intervalMs: 5 }),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+  );
+  assert.equal(calls.length, 1, "a wrong identity is never retried");
+});
+
+test("resolveLocalBudget: a malformed matching row fails immediately", async () => {
+  for (const rows of [
+    [{ id: "", groupId: "g1" }], // empty id
+    [{ id: "b", groupId: "g1", cloudFileId: 123 }], // numeric cloudFileId
+    [{ id: "b", groupId: "g1", encryptKeyId: "" }], // empty encryptKeyId
+  ]) {
+    const { send, calls } = fakeSendBudget(rows);
+    await assert.rejects(
+      () => resolveLocalBudget(send, "g1", undefined, { timeoutMs: 500, intervalMs: 5 }),
+      (e: { code?: string }) => e.code === "actual_session_failed",
+    );
+    assert.equal(calls.length, 1, "a malformed matching row must fail on the first read");
+  }
+});
+
+test("resolveLocalBudget: a non-array get-budgets result fails immediately", async () => {
+  const { send, calls } = fakeSendBudget({ not: "array" });
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", undefined, { timeoutMs: 500, intervalMs: 5 }),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+  );
+  assert.equal(calls.length, 1);
+});
+
+test("resolveLocalBudget: an SDK-rejected get-budgets fails immediately (no retry)", async () => {
+  const { send, calls } = fakeSendBudget(new Error("boom"));
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", undefined, { timeoutMs: 500, intervalMs: 5 }),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+  );
+  assert.equal(calls.length, 1, "a rejected enumeration is not retried");
+});
+
+test("resolveLocalBudget: negative control - an immediate single read fails where the barrier succeeds", async () => {
+  // The first enumeration (what the old non-retrying code read) is empty, so a
+  // one-shot read sees no budget and would fail. The bounded barrier re-reads.
+  const first = [] as Array<Record<string, unknown>>;
+  const second = [{ id: "b1", groupId: "g1", cloudFileId: "c1" }];
+  const { send, calls } = fakeSendBudget(first, second);
+  assert.deepEqual(await send("get-budgets"), first, "the old one-shot read only sees the empty snapshot");
+  const identity = await resolveLocalBudget(send, "g1", undefined, { timeoutMs: 500, intervalMs: 5 });
+  assert.equal(identity.id, "b1");
+  assert.ok(calls.length >= 2, "the barrier must retry instead of failing on the one-shot snapshot");
+});
+
+test("resolveLocalBudget: a huge interval is clamped to the 50ms ceiling so a retry still lands", async () => {
+  // If the caller's 100000ms interval were trusted, the zero-match sleep would
+  // consume the whole 1s deadline and the second (matching) snapshot would never
+  // be seen. The cap clamps it to 50ms, so the barrier retries within the window
+  // and succeeds. timeoutMs is left at the default (1000ms ceiling).
+  const row = { id: "b1", groupId: "g1", cloudFileId: "c1" };
+  const { send, calls } = fakeSendBudget([], [row]);
+  const identity = await resolveLocalBudget(send, "g1", undefined, { intervalMs: 100000 });
+  assert.deepEqual(identity, { id: "b1", groupId: "g1", cloudFileId: "c1" });
+  assert.equal(calls.length, 2, "the interval cap must still allow a second read within the deadline");
+});
+
+test("resolveLocalBudget: a huge timeout is clamped to the 1000ms ceiling, not the caller's value", async () => {
+  // A stalled (never-settling) read proves the deadline is the capped 1000ms, not
+  // the caller's 100000ms: it rejects promptly with the static diagnostic rather
+  // than waiting the caller's whole window.
+  const startedAt = Date.now();
+  const send = async (): Promise<unknown> => new Promise<unknown>(() => {});
+  await assert.rejects(
+    () => resolveLocalBudget(send, "g1", undefined, { timeoutMs: 100000 }),
+    (e: { code?: string; reason?: string }) =>
+      e.code === "actual_session_failed" && e.reason === "metadata_not_ready",
+  );
+  assert.ok(
+    Date.now() - startedAt < 5000,
+    "the deadline must be clamped to 1000ms, not the caller's huge value",
+  );
+});
+
+test("resolveLocalBudget: invalid options fail with a static code BEFORE any get-budgets call", async () => {
+  // NaN / Infinity / zero / negative (or any non-number) for either cap must
+  // throw the static session-failure code before the first SDK enumeration.
+  for (const opts of [
+    { timeoutMs: NaN },
+    { timeoutMs: Infinity },
+    { timeoutMs: 0 },
+    { timeoutMs: -5 },
+    { timeoutMs: "10" as unknown as number },
+    { intervalMs: NaN },
+    { intervalMs: Infinity },
+    { intervalMs: 0 },
+    { intervalMs: -1 },
+    { intervalMs: "50" as unknown as number },
+  ]) {
+    const { send, calls } = fakeSendBudget([{ id: "b1", groupId: "g1" }]);
+    let rejection: unknown;
+    await assert.rejects(
+      () => resolveLocalBudget(send, "g1", undefined, opts),
+      (e: unknown) => {
+        rejection = e;
+        return true;
+      },
+    );
+    assert.equal((rejection as { code?: string }).code, "actual_session_failed");
+    assert.equal(
+      calls.length,
+      0,
+      `invalid options must throw before the first get-budgets call (got opts=${JSON.stringify(opts)})`,
+    );
+  }
+});
+
+test("resolveLocalBudget: finite positives are allowed and only shortened caps are honoured", async () => {
+  // A smaller-than-ceiling finite value is honoured (still a valid bounded call),
+  // and it must not be rejected.
+  const { send, calls } = fakeSendBudget([{ id: "b1", groupId: "g1" }]);
+  const identity = await resolveLocalBudget(send, "g1", undefined, { timeoutMs: 100, intervalMs: 5 });
+  assert.equal(identity.id, "b1");
+  assert.equal(calls.length, 1);
+});
+
+test("key-test response validation is fail-closed", () => {
+  // Valid successes continue: `{}` (the SDK's known positive) and `{error:undefined}`.
+  assert.equal(classifyKeyTestResult({}), null);
+  assert.equal(classifyKeyTestResult({ error: undefined }), null);
+  // Typed SDK failures keep their reason, mapped to the allowed code.
+  assert.equal(classifyKeyTestResult({ error: { reason: "decrypt-failure" } }), "decrypt-failure");
+  assert.equal(classifyKeyTestResult({ error: { reason: "network" } }), "network");
+  assert.equal(classifyKeyTestResult({ error: { reason: "old-key-style" } }), "old-key-style");
+  assert.equal(classifyKeyTestResult({ error: { reason: "some-other-reason" } }), "actual_session_failed");
+  // Malformed / unexpected root shapes -> static failure, never load/sync.
+  for (const bad of [undefined, null, "str", [], 42, true]) {
+    assert.equal(classifyKeyTestResult(bad), "actual_session_failed");
+  }
+  // A present `error` key that is null/false/string/array, or lacks a string
+  // reason -> static failure.
+  for (const bad of [
+    { error: null },
+    { error: false },
+    { error: "x" },
+    { error: [] },
+    { error: { reason: "" } },
+    { error: { reason: 0 } },
+  ]) {
+    assert.equal(classifyKeyTestResult(bad), "actual_session_failed");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Real-SDK integration of the bounded read barrier + commit no-redownload.
+// ---------------------------------------------------------------------------
+
+test("staging worker: a transient metadata omission is hidden by the bounded read barrier", async (t) => {
+  const budgetId = "sync-metadata-barrier";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "mb-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  // Pre-seed a local budget so downloadBudget takes the LOCAL path (load + sync),
+  // which we can gate with holdFirstSync to reach the read barrier deterministically.
+  const bdir = writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    isCached: true,
+  });
+  const metaPath = path.join(bdir, "metadata.json");
+  const server = await startBudgetServer(budgetId, { holdFirstSync: true });
+  t.after(() => server.close());
+  t.after(() => server.releaseHeldSync());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir);
+
+  const client = spawnSessionWorker(buildStagingData(conn, sessionDir));
+  t.after(() => client.close().catch(() => {}));
+
+  // Wait until downloadBudget is blocked on the held prepare sync.
+  await waitUntil(() => server.requestLog.includes("POST /sync/sync"));
+  // Non-atomic metadata write in flight: corrupt the file so get-budgets drops
+  // the budget (its JSON.parse fails -> the row is filtered out).
+  assert.ok(fs.existsSync(metaPath), "pre-seeded metadata must exist");
+  fs.writeFileSync(metaPath, "{not-valid-json");
+
+  server.releaseHeldSync();
+  // Restore the metadata after a short window so the barrier re-reads a few
+  // zero-match snapshots before the budget becomes visible again.
+  const restore = setTimeout(() => {
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({ id: LOCAL_BUDGET_ID, budgetName: "T", groupId: budgetId, cloudFileId: "f-budget", isCached: true }),
+    );
+  }, 250);
+
+  const ready = await client.waitReady();
+  clearTimeout(restore);
+  assert.equal(ready.localBudgetId, LOCAL_BUDGET_ID, "the barrier must recover the exact local id");
+  assert.equal(ready.localBudgetIdentity.groupId, budgetId);
+  assert.equal(ready.localBudgetIdentity.cloudFileId, "f-budget");
+});
+
+test("commit worker: metadata changed after validation cannot re-download or sync", async (t) => {
+  const budgetId = "sync-commit-meta-change";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "mc-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  const bdir = writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    encryptKeyId: "key-x",
+    isCached: true,
+  });
+  const metaPath = path.join(bdir, "metadata.json");
+  const server = await startBudgetServer(budgetId, {
+    encrypted: true,
+    password: ENC_PASSWORD,
+    onUserGetKey: () => {
+      // A post-validation race: the budget is still present, but now belongs to a
+      // different group. This must fail BEFORE any sync or remote re-download.
+      fs.writeFileSync(
+        metaPath,
+        JSON.stringify({ id: LOCAL_BUDGET_ID, budgetName: "T", groupId: "changed-group", cloudFileId: "f-budget", encryptKeyId: "key-x", isCached: true }),
+      );
+    },
+  });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, { encryptionPassword: ENC_PASSWORD });
+
+  const postsBefore = server.syncPosts();
+  const downloadsBefore = server.requestLog.filter((r) => r === "GET /sync/download-user-file").length;
+  const uploadsBefore = server.uploadUserFilePosts();
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await assert.rejects(
+    () => client.waitCommit(),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+    "a post-validation group change must fail before any sync",
+  );
+  assert.equal(server.syncPosts(), postsBefore, "no commit sync should run after a post-validation change");
+  assert.equal(
+    server.requestLog.filter((r) => r === "GET /sync/download-user-file").length,
+    downloadsBefore,
+    "the commit must not re-download a fresh budget after a post-validation change",
+  );
+  assert.equal(
+    server.uploadUserFilePosts() - uploadsBefore,
+    0,
+    "no full-budget upload should be dispatched when the identity rejects",
+  );
+});
+
+test("commit worker: a staging-identity snapshot mismatch fails before key-test/load/sync", async (t) => {
+  const budgetId = "sync-commit-snapshot-mismatch";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "sm-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    encryptKeyId: "key-x",
+    isCached: true,
+  });
+  const server = await startBudgetServer(budgetId, { encrypted: true, password: ENC_PASSWORD });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, { encryptionPassword: ENC_PASSWORD });
+
+  // Production passes the staging snapshot; a cloudFileId drift must refuse the
+  // commit even though the local cache is otherwise intact.
+  const snapshot: LocalBudgetIdentity = {
+    id: LOCAL_BUDGET_ID,
+    groupId: budgetId,
+    cloudFileId: "different-cloud-id",
+    encryptKeyId: "key-x",
+  };
+  const postsBefore = server.syncPosts();
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID, snapshot));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await assert.rejects(
+    () => client.waitCommit(),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+    "a staging snapshot mismatch must refuse the commit",
+  );
+  assert.equal(server.syncPosts(), postsBefore, "no sync must run when the snapshot mismatch is detected");
+});
+
+test("commit worker: encrypted budget with no password fails with missing-key", async (t) => {
+  const budgetId = "sync-commit-enc-nopw";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "enp-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    encryptKeyId: "key-x",
+    isCached: true,
+  });
+  const server = await startBudgetServer(budgetId, { encrypted: true, password: ENC_PASSWORD });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, { encryptionPassword: null });
+
+  const postsBefore = server.syncPosts();
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await assert.rejects(
+    () => client.waitCommit(),
+    (e: { code?: string }) => e.code === "missing-key",
+    "an encrypted commit with no password must fail with missing-key before sync",
+  );
+  assert.equal(server.syncPosts(), postsBefore, "no sync must run when the key-test short-circuits");
+});
+
+test("commit worker: encrypted budget with a wrong password fails with decrypt-failure", async (t) => {
+  const budgetId = "sync-commit-enc-wrongpw";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "ewp-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    encryptKeyId: "key-x",
+    isCached: true,
+  });
+  const server = await startBudgetServer(budgetId, { encrypted: true, password: ENC_PASSWORD });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, { encryptionPassword: "not-the-password" });
+
+  const postsBefore = server.syncPosts();
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await assert.rejects(
+    () => client.waitCommit(),
+    (e: { code?: string }) => e.code === "decrypt-failure",
+    "a wrong E2EE password must fail the key-test and yield no ack",
+  );
+  assert.equal(server.syncPosts(), postsBefore, "no sync must run when the key-test fails");
+});
+
+test("commit worker: encrypted budget with the correct password commits and syncs", async (t) => {
+  const budgetId = "sync-commit-enc-ok";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "eok-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    encryptKeyId: "key-x",
+    isCached: true,
+  });
+  const server = await startBudgetServer(budgetId, { encrypted: true, password: ENC_PASSWORD });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, { encryptionPassword: ENC_PASSWORD });
+
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await client.waitCommit();
+  assert.ok(server.syncPosts() >= 1, "the commit must run an explicit sync after a successful key-test");
+});
+
+// ---------------------------------------------------------------------------
+// Commit transport rule: deny the SDK's optional full-budget snapshot upload.
+// ---------------------------------------------------------------------------
+
+test("isCommitSnapshotUpload: only the full-budget upload endpoint for the commit role is denied", () => {
+  // Commit role: the snapshot upload endpoint is denied.
+  assert.equal(isCommitSnapshotUpload("/sync/upload-user-file", "commit"), true);
+  assert.equal(
+    isCommitSnapshotUpload("http://server.example/sync/upload-user-file", "commit"),
+    true,
+  );
+  assert.equal(
+    isCommitSnapshotUpload(new URL("https://s/sync/upload-user-file?x=1"), "commit"),
+    true,
+  );
+  assert.equal(
+    isCommitSnapshotUpload(new Request("https://s/sync/upload-user-file"), "commit"),
+    true,
+  );
+  // Commit role: the CRDT + download endpoints stay allowed.
+  assert.equal(isCommitSnapshotUpload("/sync/sync", "commit"), false);
+  assert.equal(isCommitSnapshotUpload("/sync/download-user-file", "commit"), false);
+  assert.equal(isCommitSnapshotUpload("/sync/user-get-key", "commit"), false);
+  // A trailing-slash / non-matching path is not an upload.
+  assert.equal(isCommitSnapshotUpload("/sync/upload-user-file/", "commit"), false);
+  // The rule is commit-only: a staging worker still uploads a full snapshot.
+  assert.equal(isCommitSnapshotUpload("/sync/upload-user-file", "staging"), false);
+  // Unparseable URL fails CLOSED for the commit role (deny), not a raw parse error.
+  assert.equal(isCommitSnapshotUpload("http://[bad", "commit"), true);
+  // A non-commit role with an unparseable URL is allowed (staging path).
+  assert.equal(isCommitSnapshotUpload("http://[bad", "staging"), false);
+});
+
+test("commit worker: a stale lastUploaded budget still commits CRDT but never uploads the full file", async (t) => {
+  const budgetId = "sync-commit-no-full-upload";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "nfu-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  // Pre-seed a local budget whose metadata deliberately has NO `lastUploaded` and
+  // DOES carry cloudFileId + groupId: the SDK's `possiblyUpload` therefore WOULD
+  // fire a full `upload()` (POST /sync/upload-user-file) during load-budget. The
+  // commit worker must deny that at the transport shim BEFORE dispatch and still
+  // CRDT-sync the staged changes normally.
+  writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    isCached: true,
+  });
+  const server = await startBudgetServer(budgetId);
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir);
+  const uploadsBefore = server.uploadUserFilePosts();
+
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await client.waitCommit();
+  // The commit DID run its explicit CRDT sync...
+  assert.ok(server.syncPosts() >= 1, "the commit must still run the public CRDT sync");
+  // ...but the full-budget snapshot upload was denied before any dispatch.
+  assert.equal(
+    server.uploadUserFilePosts() - uploadsBefore,
+    0,
+    "the commit worker must never dispatch a full-budget upload-user-file",
+  );
+  assert.ok(
+    !server.requestLog.some((r) => r === "POST /sync/upload-user-file"),
+    "no full-budget upload request may reach the server during a commit",
+  );
+});
+
+test("commit worker: a post-validation numeric encryptKeyId is rejected at load, no sync/upload", async (t) => {
+  const budgetId = "sync-commit-enc-numkey";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "nk-"));
+  const sessionDir = fs.mkdtempSync(path.join(cacheDir, SESSION_DIR_PREFIX));
+  const bdir = writeBudgetMetadata(sessionDir, LOCAL_BUDGET_ID, {
+    id: LOCAL_BUDGET_ID,
+    budgetName: "T",
+    groupId: budgetId,
+    cloudFileId: "f-budget",
+    encryptKeyId: "key-x",
+    isCached: true,
+  });
+  const metaPath = path.join(bdir, "metadata.json");
+  const server = await startBudgetServer(budgetId, {
+    encrypted: true,
+    password: ENC_PASSWORD,
+    onUserGetKey: () => {
+      // A post-validation race: the budget is still present and the correct
+      // password is supplied, so the key-test passes, but the RAW loaded prefs
+      // field is a NUMBER (not a string). `invalidOptionalField` must reject it
+      // BEFORE the `presentField` normalization could silently collapse it to
+      // "absent", so the commit fails rather than proceeding (or re-downloading).
+      fs.writeFileSync(
+        metaPath,
+        JSON.stringify({ id: LOCAL_BUDGET_ID, budgetName: "T", groupId: budgetId, cloudFileId: "f-budget", encryptKeyId: 123, isCached: true }),
+      );
+    },
+  });
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, { encryptionPassword: ENC_PASSWORD });
+
+  const postsBefore = server.syncPosts();
+  const uploadsBefore = server.uploadUserFilePosts();
+  const client = spawnSessionWorker(buildCommitData(conn, sessionDir, LOCAL_BUDGET_ID));
+  t.after(() => client.terminateWorker().catch(() => {}));
+
+  await assert.rejects(
+    () => client.waitCommit(),
+    (e: { code?: string }) => e.code === "actual_session_failed",
+    "a raw numeric encryptKeyId in the post-load prefs must reject the commit",
+  );
+  assert.equal(server.syncPosts(), postsBefore, "no commit sync should run after a raw-field load rejection");
+  assert.equal(
+    server.uploadUserFilePosts() - uploadsBefore,
+    0,
+    "no full-budget upload should be dispatched when the load rejects",
+  );
+});
+
+test("runIsolatedActualSession: exactly one prepare zip download, and no commit re-download", async (t) => {
+  const budgetId = "sync-download-count";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "dc-"));
+  const server = await startBudgetServer(budgetId);
+  t.after(() => server.close());
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir);
+
+  await runIsolatedActualSession(conn, async () => "ok");
+
+  const downloads = server.requestLog.filter((r) => r === "GET /sync/download-user-file").length;
+  assert.equal(downloads, 1, "the prepare stage must download the zip exactly once");
+});
+
+test("runIsolatedActualSession: API-key auth is preserved end-to-end", async (t) => {
+  const budgetId = "sync-apikey";
+  const cacheDir = fs.mkdtempSync(path.join(tmpDir, "ak-"));
+  const server = await startBudgetServer(budgetId);
+  t.after(() => server.close());
+  // Deliberately credential-bearing so the test can prove it never leaks.
+  const conn = makeConn(server.baseUrl, budgetId, cacheDir, {
+    authMethod: "apikey",
+    credential: "SENTINEL_API_KEY",
+  });
+
+  await runIsolatedActualSession(conn, async (api) => {
+    const accounts = (await api.getAccounts()) as Array<{ id: string }>;
+    await api.importTransactions(accounts[0]!.id, [
+      {
+        account: accounts[0]!.id,
+        date: "2026-01-01",
+        amount: -50,
+        payee_name: "A",
+        imported_payee: "A",
+        imported_id: "IMP-APIKEY",
+        cleared: true,
+      },
+    ]);
+  });
+
+  assert.ok(server.hasFinancialId("IMP-APIKEY"), "an API-key-authenticated session must commit its staged CRDT");
+  assert.ok(
+    !server.requestLog.some((r) => r.includes("SENTINEL_API_KEY")),
+    "the API key must never leak into the request log",
+  );
 });

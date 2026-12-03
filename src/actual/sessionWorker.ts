@@ -11,6 +11,20 @@ import type {
 } from "./session.js";
 import type * as ActualModuleType from "@actual-app/api";
 
+/**
+ * The exact LOCAL budget identity for one Sync ID, as resolved from a single
+ * `get-budgets` enumeration. `cloudFileId` / `encryptKeyId` are host-only
+ * internal markers (never interpolated into an error message or log), but they
+ * MUST be cross-checked against the memory prefs snapshot so a budget whose
+ * encryption/cloud identity changed is never silently repaired or re-downloaded.
+ */
+export type LocalBudgetIdentity = {
+  id: string;
+  groupId: string;
+  cloudFileId?: string;
+  encryptKeyId?: string;
+};
+
 // ---------------------------------------------------------------------------
 // Transport fence.
 //
@@ -64,6 +78,7 @@ export const workerDiagnosticCodes: ReadonlySet<string> = new Set([
   "invalid-password",
   "budget-not-found",
   "aborted",
+  "metadata_not_ready",
 ]);
 
 const DIAGNOSTIC_CODES = workerDiagnosticCodes;
@@ -116,10 +131,58 @@ export function abortForFence(controller: AbortController): void {
   controller.abort(fenceError());
 }
 
+/**
+ * Decode whether a request target is the SDK's optional FULL-budget snapshot
+ * upload (`upload()` -> `POST /upload-user-file`). For the COMMIT worker only:
+ * when `role` is "commit" and the request path ends with `/upload-user-file`, the
+ * request is a hidden full-budget re-upload that this importer never needs (the
+ * public CRDT `/sync/sync` endpoint is what actually commits staged changes and
+ * MUST stay allowed). A request whose URL cannot be resolved (malformed or
+ * relative garbage) is treated as an upload so the commit worker fails CLOSED
+ * (a static `fenceError`) instead of leaking a raw URL-parse error into the SDK.
+ * `Request` objects, absolute/relative strings, and `URL` objects are all
+ * accepted; nothing is interpolated or logged.
+ */
+export function isCommitSnapshotUpload(input: Request | string | URL, role: string): boolean {
+  if (role !== "commit") return false;
+  let url: URL;
+  try {
+    const raw =
+      typeof input === "string"
+        ? input
+        : input instanceof Request
+          ? input.url
+          : input.toString();
+    url = new URL(raw, "http://localhost");
+  } catch {
+    // Unparseable: deny it so a broken request can never trigger a full upload.
+    return true;
+  }
+  return url.pathname.endsWith("/upload-user-file");
+}
+
 (globalThis as { fetch: typeof fetch }).fetch = (
   input: Request | string | URL,
   init?: RequestInit,
 ): Promise<Response> => {
+  // COMMIT worker: deny the SDK's fire-and-forget FULL-budget snapshot upload
+  // (`upload()` -> `/upload-user-file`) for the ENTIRE worker lifetime. This
+  // importer never needs a full-budget re-upload, and the SDK's `upload()` already
+  // swallows the denial (`upload().catch(() => {})`) so no hidden full-budget
+  // upload can race or duplicate a commit. The rule is checked on EVERY call and
+  // never toggled on/off after a metadata check (a delayed fire-and-forget
+  // dispatch after ready still hits this same guard). The public CRDT sync
+  // endpoint (`/sync/sync`) is NOT blocked, so the commit's staged CRDT upload
+  // proceeds normally. Must reject BEFORE calling the real fetch so the SDK never
+  // dispatches a snapshot request and no request-then-abort (too late) occurs.
+  // `data` may be undefined when the module is loaded outside a worker (the
+  // direct transport-fence unit tests), so it defaults to the staging role.
+  const role = (data as SessionWorkerData | undefined)?.role ?? "staging";
+  if (role === "commit" && isCommitSnapshotUpload(input, role)) {
+    deniedFetches += 1;
+    return Promise.reject(fenceError());
+  }
+
   // Must reject BEFORE calling the real fetch while the fence is closed. The
   // SDK's `postBinary` turns the rejection into a `PostError("network-failure")`
   // and a subsequent auto-sync is harmless.
@@ -235,6 +298,8 @@ const data = workerData as SessionWorkerData;
 const ALLOWED_CODES = new Set([
   "actual_session_failed",
   "network-failure",
+  "network",
+  "old-key-style",
   "budget-not-found",
   "missing-key",
   "decrypt-failure",
@@ -257,6 +322,234 @@ function errorWithCode(msg: string): Error {
   const e = new Error(msg);
   (e as { code?: string }).code = "actual_session_failed";
   return e;
+}
+
+// ---------------------------------------------------------------------------
+// Local budget-read visibility barrier.
+//
+// The SDK's `get-budgets` handler enumerates the document dir and parses each
+// budget's `metadata.json` with a non-atomic `readFile` + `JSON.parse`. A
+// fire-and-forget `savePrefs` write can therefore briefly produce a partially
+// written / unparseable metadata file, which the handler silently drops (it
+// returns `null` for that entry). The strict identity checks are correct, but a
+// single snapshot read must not fail merely because the budget was momentarily
+// invisible. `resolveLocalBudget` is a bounded LOCAL read barrier: it re-enumerates
+// `get-budgets` until a single exact match appears (or a fixed deadline / read
+// cap is hit), while any non-recoverable condition (malformed row, duplicate
+// group, id mismatch, non-array result, rejected enumeration) fails IMMEDIATELY
+// with a static error. It never retries a wrong identity, never repairs a group,
+// and never falls back to a remote fetch. Only `get-budgets` is called; there is
+// no provider / network call inside the helper.
+//
+// The diagnostic code for a persistent zero/deadline is the STATIC
+// `metadata_not_ready`; it is added to the closed WorkerDiagnosticCode set but is
+// NOT a new public `code` (the public code stays `actual_session_failed`).
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize an optional cloud/key field: `undefined` / `null` / empty string are
+ * all treated as "absent", anything else must be a non-empty string. Used ONLY
+ * for equality checks, never for logging (so credentials never leak).
+ */
+function presentField(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+/** A present (non-undefined/null) optional field must be a non-empty string. */
+function invalidOptionalField(v: unknown): boolean {
+  if (v === undefined || v === null) return false;
+  return !isNonEmptyString(v);
+}
+
+/** A static SDK failure with a fixed code and a static message (no dynamic
+ *  path/group/id interpolation, so untrusted values never leak). */
+function makeError(code: string): Error {
+  const message = code === "actual_session_failed" ? "Actual session failed" : code;
+  const e = new Error(message);
+  (e as { code?: string }).code = code;
+  return e;
+}
+
+function localBudgetMismatchError(label?: string): Error {
+  const e = makeError("actual_session_failed");
+  if (label !== undefined) (e as { mismatch?: string }).mismatch = label;
+  return e;
+}
+
+/** A non-null, non-array plain object (the only shape any structured SDK message
+ *  may legitimately take; rejects null, arrays, strings, primitives). */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Validate and clamp a caller-supplied bounded option. The aggressive caps are a
+ * fail-closed ceiling: a value may only SHORTEN the constant, never extend it.
+ * `undefined` keeps the default; a finite positive number is clamped to `cap`;
+ * NaN / Infinity / zero / negative (or a non-number) throw a STATIC session
+ * failure BEFORE any `get-budgets` call is made.
+ */
+function capOption(v: unknown, fallback: number, cap: number): number {
+  if (v === undefined) return fallback;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+    throw makeError("actual_session_failed");
+  }
+  return Math.min(v, cap);
+}
+
+/** Persistent zero matches / deadline exceeded: static code + metadata diagnostic. */
+function metadataNotReadyError(): Error {
+  const e = makeError("actual_session_failed");
+  (e as { reason?: string }).reason = "metadata_not_ready";
+  return e;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type GetBudgetsOutcome =
+  | { kind: "value"; value: unknown }
+  | { kind: "rejected" }
+  | { kind: "stalled" };
+
+/**
+ * Run one `get-budgets` enumeration bounded by `deadline`. Because the SDK
+ * handler can itself stall (a wedged file call), the read is raced against a
+ * single cleanup-cleared deadline timer that rejects/pops a "stalled" result, so
+ * a stuck read cannot hang past the deadline. The timer is always cleared on
+ * settle to avoid leaking.
+ */
+function boundedGetBudgets(
+  send: (name: string, args?: unknown) => Promise<unknown>,
+  deadline: number,
+): Promise<GetBudgetsOutcome> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (outcome: GetBudgetsOutcome): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve({ kind: "stalled" });
+    }, Math.max(0, deadline - performance.now()));
+    send("get-budgets").then(
+      (value) => settle({ kind: "value", value }),
+      () => settle({ kind: "rejected" }),
+    );
+  });
+}
+
+/**
+ * Boundedly resolve the single LOCAL budget whose `groupId` is exactly `groupId`.
+ * Only `send('get-budgets')` is invoked beneath this function; there is no other
+ * RPC / network path, so a retry never crosses the transport fence.
+ *
+ * - Zero matches: re-read after `min(intervalMs, remaining)`, up to the deadline
+ *   and at most 21 reads. Persistent zero / deadline => `metadata_not_ready`.
+ * - Any other condition fails IMMEDIATELY (never retried): a non-array result, a
+ *   rejected enumeration, a malformed matching row (invalid non-empty
+ *   id/group/cloud/encrypt fields), duplicate group ids (>1), or an `expectedId`
+ *   mismatch.
+ * - `timeoutMs` / `intervalMs` are strongly-bounded caps: only finite positive
+ *   values are accepted and each is CLAMPED to at most 1000ms / 50ms, so a caller
+ *   can only shorten the window, never extend it. NaN / Infinity / non-positive
+ *   (or a non-number) throw a STATIC session failure BEFORE the first read.
+ */
+export async function resolveLocalBudget(
+  send: (name: string, args?: unknown) => Promise<unknown>,
+  groupId: string,
+  expectedId?: string,
+  options: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<LocalBudgetIdentity> {
+  // Validate + clamp the caps up front so a malformed option fails closed before
+  // any SDK call, and a huge value is trimmed to the constant ceiling.
+  const timeoutMs = capOption(options.timeoutMs, 1000, 1000);
+  const intervalMs = capOption(options.intervalMs, 50, 50);
+  const deadline = performance.now() + timeoutMs;
+  let reads = 0;
+
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0 || reads >= 21) throw metadataNotReadyError();
+    reads += 1;
+
+    const outcome = await boundedGetBudgets(send, deadline);
+    if (outcome.kind === "stalled") throw metadataNotReadyError();
+    if (outcome.kind === "rejected") throw localBudgetMismatchError("enum-rejected");
+    const budgets = outcome.value;
+    if (!Array.isArray(budgets)) throw localBudgetMismatchError("enum-not-array");
+
+    let matched: LocalBudgetIdentity | null = null;
+    let matchCount = 0;
+    for (const row of budgets) {
+      if (row === null || typeof row !== "object") continue;
+      const r = row as Record<string, unknown>;
+      if (r.groupId !== groupId) continue;
+      matchCount += 1;
+      if (matchCount === 1) {
+        if (!isNonEmptyString(r.id) || !isNonEmptyString(r.groupId)) {
+          throw localBudgetMismatchError("row-id-or-group-invalid");
+        }
+        if (invalidOptionalField(r.cloudFileId) || invalidOptionalField(r.encryptKeyId)) {
+          throw localBudgetMismatchError("row-cloud-or-encrypt-invalid");
+        }
+        const cloud = presentField(r.cloudFileId);
+        const encrypt = presentField(r.encryptKeyId);
+        matched = {
+          id: r.id,
+          groupId: r.groupId,
+          ...(cloud !== undefined ? { cloudFileId: cloud } : {}),
+          ...(encrypt !== undefined ? { encryptKeyId: encrypt } : {}),
+        };
+      }
+    }
+
+    if (matchCount === 1 && matched !== null) {
+      if (expectedId !== undefined && matched.id !== expectedId) throw localBudgetMismatchError("expected-id-mismatch");
+      return matched;
+    }
+    if (matchCount === 0) {
+      const waitMs = Math.min(intervalMs, Math.max(0, deadline - performance.now()));
+      if (waitMs <= 0) throw metadataNotReadyError();
+      await sleep(waitMs);
+      continue;
+    }
+    throw localBudgetMismatchError("duplicate-group");
+  }
+}
+
+/**
+ * Fail-closed classification of a `key-test` response (worker-local pure
+ * function, exported only so the deterministic tests can exercise it without a
+ * live SDK - there is no new production hook and no external API change).
+ *
+ * The SDK returns `{}` on success or `{ error: { reason } }` on failure; it does
+ * NOT throw. Any other shape is malformed and must be treated as a STATIC
+ * failure, never falling through to load/sync:
+ *   - undefined / null / a string / an array / a primitive => malformed;
+ *   - an `error` key that is null / false / a string / an array / a non-string
+ *     reason => malformed.
+ * Returns the SDK failure `code` to surface, or `null` when the response is a
+ * valid success.
+ */
+export function classifyKeyTestResult(result: unknown): string | null {
+  if (!isPlainObject(result)) return "actual_session_failed";
+  const err = result.error;
+  if (err === undefined) return null; // `{}` (or `{error: undefined}`) => success
+  if (!isPlainObject(err) || !isNonEmptyString(err.reason)) return "actual_session_failed";
+  return err.reason === "network" || err.reason === "old-key-style" || err.reason === "decrypt-failure"
+    ? err.reason
+    : "actual_session_failed";
 }
 
 const CALLABLE_METHODS = new Set([
@@ -325,34 +618,50 @@ async function runStaging(): Promise<void> {
   currentPhase = "prepare_download";
   await actual.downloadBudget(data.budgetId, downloadArgs(data.encryptionPassword));
 
-  // Resolve the single LOCAL budget id for this Sync ID. downloadBudget's cached
-  // path is keyed on groupId, and a later COMMIT worker must reopen the SAME
-  // local cache, so we require exactly one local budget with this groupId.
-  currentPhase = "prepare_metadata";
-  const budgets = (await libHandle.send("get-budgets")) as Array<{
-    id?: unknown;
-    groupId?: unknown;
-  }>;
-  const matches = budgets.filter((b) => b.groupId === data.budgetId);
-  if (matches.length !== 1) {
-    throw errorWithCode(
-      `Expected exactly one local budget for sync id "${data.budgetId}", found ${matches.length}`,
-    );
-  }
-  const localBudgetId = matches[0]!.id;
-  if (typeof localBudgetId !== "string" || localBudgetId.length === 0) {
-    throw errorWithCode(`Local budget id for "${data.budgetId}" is not a non-empty string`);
-  }
-
-  // Close the fence and only THEN report ready (the host never launches the
-  // COMMIT worker until it has the local id, so no prepare request can cross
-  // the boundary).
+  // Close the transport fence IMMEDIATELY after downloadBudget, BEFORE the local
+  // metadata read barrier. The budget is fully cached in plaintext by now, and
+  // the read barrier re-enumerates `get-budgets` (a LOCAL filesystem walk) until
+  // the budget is visible; that wait must never make an SDK network request, so
+  // the fence is closed first.
   currentPhase = "fence_close";
   await closeTransportFence();
+
+  // Resolve the single LOCAL budget for this Sync ID from the in-memory prefs
+  // (never disk, never `{prefs}`) plus a bounded local enumeration. The loaded
+  // prefs' id/group must match the connection exactly, and the enumerated LOCAL
+  // snapshot must agree on cloudFileId/encryptKeyId; any mismatch or a budget
+  // that is momentarily invisible (non-atomic metadata write) is handled here.
+  currentPhase = "prepare_metadata";
+  const rawPrefs = await libHandle.send("load-prefs");
+  if (rawPrefs === null || typeof rawPrefs !== "object") throw localBudgetMismatchError("prefs-not-object");
+  const prefs = rawPrefs as Record<string, unknown>;
+  if (!isNonEmptyString(prefs.id)) throw localBudgetMismatchError("prefs-id-invalid");
+  if (prefs.groupId !== data.budgetId) throw localBudgetMismatchError("prefs-group-mismatch");
+  // Fail closed on RAW prefs fields BEFORE any `presentField` normalization: a
+  // `null` is valid (unencrypted SKD omits/returns null), but a NUMBER / object /
+  // empty string must reject rather than collapse to "absent".
+  if (invalidOptionalField(prefs.cloudFileId) || invalidOptionalField(prefs.encryptKeyId)) {
+    throw localBudgetMismatchError("prefs-raw-field-invalid");
+  }
+  const prefId: string = prefs.id as string;
+
+  const sendBudget = (name: string, args?: unknown) => libHandle!.send(name, args);
+  const identity = await resolveLocalBudget(sendBudget, data.budgetId, prefId);
+  if (presentField(identity.cloudFileId) !== presentField(prefs.cloudFileId)) {
+    throw localBudgetMismatchError("cloud-id-mismatch");
+  }
+  if (presentField(identity.encryptKeyId) !== presentField(prefs.encryptKeyId)) {
+    throw localBudgetMismatchError("encrypt-id-mismatch");
+  }
+  const localBudgetId = identity.id;
+
+  // Only THEN report ready (the host never launches the COMMIT worker until it
+  // has the local id and the identity snapshot).
   currentPhase = "staging_ready";
   post({
     kind: "ready",
     localBudgetId,
+    localBudgetIdentity: identity,
     fetchStats: { realFetchCalls, deniedFetches },
   });
 
@@ -433,32 +742,79 @@ async function runCommit(): Promise<void> {
     libHandle = (await actual.init(data.initOptions)) as unknown as {
       send: (name: string, args?: unknown) => Promise<unknown>;
     };
+    const sendBudget = (name: string, args?: unknown) => libHandle!.send(name, args);
 
-    // Verify the cached budget BEFORE the SDK's downloadBudget falls back to a
-    // remote fetch. If the local cache is missing or belongs to a different
-    // group, downloadBudget would silently download a fresh empty budget. A
-    // mismatched id here is a fixed failure (no cached reopen). Crucially we
-    // use `filter`, NOT `.some`, because the SDK's own downloadBudget picks the
-    // FIRST local budget matching the groupId; if duplicate groupIds exist the
-    // commit must refuse rather than let the SDK select a possibly-wrong one.
+    // Verify the cached budget BEFORE the SDK could fall back to a remote fetch.
+    // `resolveLocalBudget` re-enumerates LOCALLY (bounded) and rejects on any
+    // non-recoverable condition: missing / momentarily-invisible budget
+    // (metadata_not_ready), duplicate group ids, a malformed matching row, or an
+    // id mismatch. No `actual.downloadBudget` is used anywhere in runCommit, so
+    // the SDK never re-enumerates or silently re-downloads; `actual.loadBudget`
+    // below only opens the EXACT local id.
     currentPhase = "commit_metadata";
-    const budgets = (await libHandle.send("get-budgets")) as Array<{
-      id?: unknown;
-      groupId?: unknown;
-    }>;
-    const matches = budgets.filter((b) => b.groupId === data.budgetId);
-    const found = matches.length === 1 && matches[0]!.id === data.localBudgetId;
-    if (!found) {
-      post(commitErrorResponse({ code: "actual_session_failed", origin: "operation" }));
-      return;
+    const identity = await resolveLocalBudget(sendBudget, data.budgetId, data.localBudgetId);
+
+    // When the staging worker resolved the same identity it supplies a snapshot
+    // (`expectedLocalBudget` is always set in production). Require id, group and
+    // the normalized cloud/key fields to match EXACTLY; a change between staging
+    // and commit is a failure (never repair the group, never fall back).
+    if (data.expectedLocalBudget) {
+      const exp = data.expectedLocalBudget;
+      if (
+        identity.id !== exp.id ||
+        identity.groupId !== exp.groupId ||
+        presentField(identity.cloudFileId) !== presentField(exp.cloudFileId) ||
+        presentField(identity.encryptKeyId) !== presentField(exp.encryptKeyId)
+      ) {
+        throw localBudgetMismatchError();
+      }
     }
 
-    // Cached reopen + explicit public sync. Both the SDK's downloadBudget and
-    // public sync throw on sync errors; neither returns a `{error}` to inspect
-    // (that is `raw session.send('sync')`), so reaching here means a genuine
-    // success.
-    currentPhase = "commit_download";
-    await actual.downloadBudget(data.budgetId, downloadArgs(data.encryptionPassword));
+    // E2EE key validation, done BEFORE any load/sync so a wrong password never
+    // touches the database. The SDK's `key-test` returns `{}` on success or
+    // `{ error: { reason } }`; it does NOT throw. The response is classified
+    // fail-closed: any malformed shape (null / string / array / a non-object
+    // `error`) is a STATIC failure, never falling through to load/sync.
+    if (identity.encryptKeyId) {
+      currentPhase = "commit_key";
+      if (!isNonEmptyString(data.encryptionPassword)) throw makeError("missing-key");
+      if (presentField(identity.cloudFileId) === undefined) throw localBudgetMismatchError();
+      const keyResult = await libHandle.send("key-test", {
+        cloudFileId: identity.cloudFileId,
+        password: data.encryptionPassword,
+      });
+      const keyErrorCode = classifyKeyTestResult(keyResult);
+      if (keyErrorCode !== null) throw makeError(keyErrorCode);
+    }
+
+    // Reopen the EXACT local id and re-check the freshly loaded prefs against the
+    // validated snapshot INCLUDING encryption markers. This prevents the SDK's
+    // silent fresh remote-download fallback if the metadata changed between the
+    // validation above and the load.
+    currentPhase = "commit_load";
+    await actual.loadBudget(identity.id);
+    const rawPrefs = await libHandle.send("load-prefs");
+    if (rawPrefs === null || typeof rawPrefs !== "object") throw localBudgetMismatchError();
+    const prefs = rawPrefs as Record<string, unknown>;
+    // Fail closed on RAW post-load prefs BEFORE the `presentField` comparison: a
+    // `null` encryptKeyId/cloudFileId is valid (unencrypted budget), but a NUMBER /
+    // object / empty string means the identity drifted and must reject (never
+    // repair, never silently re-download) even though it would compare equal
+    // after normalization.
+    if (invalidOptionalField(prefs.cloudFileId) || invalidOptionalField(prefs.encryptKeyId)) {
+      throw localBudgetMismatchError();
+    }
+    if (
+      prefs.id !== identity.id ||
+      prefs.groupId !== identity.groupId ||
+      presentField(prefs.cloudFileId) !== presentField(identity.cloudFileId) ||
+      presentField(prefs.encryptKeyId) !== presentField(identity.encryptKeyId)
+    ) {
+      throw localBudgetMismatchError();
+    }
+
+    // Explicit public sync. `actual.sync()` force-enables syncing and throws on a
+    // sync error (`result.error`), so reaching here is a genuine success.
     currentPhase = "commit_sync";
     await actual.sync();
     currentPhase = "commit_close";
