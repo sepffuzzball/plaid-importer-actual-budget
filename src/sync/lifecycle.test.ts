@@ -612,3 +612,93 @@ test("bucketDelta: ordinary removed (no promotion pair) still flows to removalsB
     "pend_lonely",
   );
 });
+
+test("processRemovals: a beforeMutation disable is NOT swallowed and aborts the plan", async () => {
+  const runId = syncRuns.start({ triggeredBy: "manual", scope: "all", ownerUserId });
+
+  const fakeApi = {
+    deleteTransaction: async () => {
+      throw new Error("should not be reached");
+    },
+    updateTransaction: async () => {
+      throw new Error("should not be reached");
+    },
+  };
+
+  const disabled = new Error("transactions disabled");
+  const importedIdMap = new Map([
+    ["P-gate", { id: "actual-gate", payee: "Acme", amount: -100, date: "2026-05-15" }],
+  ]);
+
+  await assert.rejects(
+    processRemovals(
+      fakeApi as never,
+      runId,
+      "actual-acct-gate",
+      [
+        {
+          plaidTransactionId: "P-gate",
+          plaidAccountId: "plaid-acct-gate",
+          actualAccountId: "actual-acct-gate",
+          plaidItemId: "item-gate",
+        },
+      ],
+      importedIdMap,
+      silentLog,
+      () => {
+        throw disabled;
+      },
+    ),
+    (err: unknown) => err === disabled,
+    "a beforeMutation throw must not be swallowed by the inner catch",
+  );
+
+  syncRuns.finish({ id: runId, status: "success", totalImported: 0 });
+});
+
+test("processPromotions: a beforeMutation disable is NOT swallowed and aborts the plan", async () => {
+  const runId = syncRuns.start({ triggeredBy: "manual", scope: "all", ownerUserId });
+
+  const fakeApi = {
+    deleteTransaction: async () => {
+      throw new Error("should not be reached");
+    },
+    updateTransaction: async () => {
+      throw new Error("should not be reached");
+    },
+  };
+
+  const disabled = new Error("transactions disabled");
+  const importedIdMap = new Map([
+    ["pend_gate", { id: "actual-gate", payee: null, amount: -100, date: "2026-05-13" }],
+  ]);
+
+  const promotion = {
+    plaidPostedTransactionId: "post_gate",
+    plaidPendingTransactionId: "pend_gate",
+    plaidAccountId: "plaid-acct-gate",
+    actualAccountId: "actual-acct-gate",
+    plaidItemId: "item-gate",
+    amount: -100,
+    date: "2026-05-13",
+    importedPayee: "X",
+  };
+
+  await assert.rejects(
+    processPromotions(
+      fakeApi as never,
+      runId,
+      "actual-acct-gate",
+      [promotion],
+      importedIdMap,
+      silentLog,
+      () => {
+        throw disabled;
+      },
+    ),
+    (err: unknown) => err === disabled,
+    "a beforeMutation throw must not be swallowed by the inner catch",
+  );
+
+  syncRuns.finish({ id: runId, status: "success", totalImported: 0 });
+});

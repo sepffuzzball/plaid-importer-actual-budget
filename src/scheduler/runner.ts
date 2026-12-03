@@ -2,6 +2,7 @@ import { plaidAccounts, schedules } from "../db/queries.js";
 import type { RunLogger } from "../sync/lifecycle.js";
 import { nextOccurrence } from "./recurrence.js";
 import { isSyncRunning, runSync } from "../sync/run.js";
+import { itemProductPolicies } from "../products/store.js";
 
 let timer: NodeJS.Timeout | undefined;
 
@@ -27,10 +28,14 @@ export async function tick(now: number = Date.now(), log: TickLogger = NOOP): Pr
 
     // Expand the scheduled connections to their accounts (owned). The sync engine
     // pulls each connection once and fans out to every profile mapping it.
+    // Connections whose item policy does not enable Transactions are skipped.
     const wanted = new Set(itemIds);
     const accountIds = plaidAccounts
       .listByOwner(s.owner_user_id)
-      .filter((a) => wanted.has(a.item_id))
+      .filter(
+        (a) =>
+          wanted.has(a.item_id) && itemProductPolicies.transactionsEnabled(a.item_id),
+      )
       .map((a) => a.plaid_account_id);
 
     try {

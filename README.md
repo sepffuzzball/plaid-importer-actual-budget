@@ -13,6 +13,9 @@ local encrypted journal, so adding more budgets never costs more Plaid calls.
 > **Serve it over HTTPS.** Plaid's OAuth banks require an HTTPS callback URL;
 > without HTTPS only non-OAuth institutions can be linked. See [DEPLOY.md](DEPLOY.md).
 
+See [PRODUCTS.md](PRODUCTS.md) for the per-product capability controls and what
+each one does - and does not do. This is current work, not yet published.
+
 ## Features
 
 - **At-a-glance overview**: transactions imported in the last 30 days (with
@@ -60,6 +63,10 @@ local encrypted journal, so adding more budgets never costs more Plaid calls.
 - **Light and dark**: follows your system until you pick one.
 - **Version on screen**: the running version shows next to the title in the top
   bar, so you always know which build you're on.
+- **Multi-product capabilities**: transactions, liabilities, balances, recurring,
+  investments, statements, refresh actions, and asset reports, with a global
+  admin policy and per-connection toggles. What each does - and does not do - is
+  in [PRODUCTS.md](PRODUCTS.md).
 - **Unraid**: setup instructions in [DEPLOY.md](DEPLOY.md).
 
 ## Screenshots

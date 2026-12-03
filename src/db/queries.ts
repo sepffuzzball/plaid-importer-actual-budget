@@ -165,6 +165,35 @@ export const plaidItems = {
       )
       .all(ownerUserId);
   },
+
+  /**
+   * Connections an owner may still act on after a reload. Always returns the
+   * owner's non-removed items (normal connection management). Additionally
+   * returns the owner's REMOVED items only while they retain at least one
+   * asset-report row owned by the same owner for the same item, so the owner can
+   * finish cleaning up those retained reports without the item being listed
+   * otherwise. A removed item with no retained report is omitted. The report
+   * existence subquery is owner-scoped (owner_user_id matches the outer item's
+   * owner_user_id, not just any row) so cross-owner reports never resurrect
+   * another user's connection. Existing listByOwner is untouched.
+   */
+  listByOwnerWithReportCleanup(ownerUserId: number): PlaidItemRow[] {
+    return db()
+      .prepare<[number], PlaidItemRow>(
+        `SELECT * FROM plaid_items
+         WHERE owner_user_id = ?
+           AND (
+             status != 'removed'
+             OR EXISTS (
+               SELECT 1 FROM asset_reports ar
+               WHERE ar.owner_user_id = plaid_items.owner_user_id
+                 AND ar.item_id = plaid_items.id
+             )
+           )
+         ORDER BY created_at ASC`,
+      )
+      .all(ownerUserId);
+  },
 };
 
 export const plaidAccounts = {

@@ -1,10 +1,12 @@
 // Admin settings: who may register, how often a bank may be pulled, how much
-// history a new link asks for, and every user's profiles.
+// history a new link asks for, which Plaid products are available, and every
+// user's profiles.
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { FiCheck, FiEye, FiEyeOff } from "react-icons/fi";
 import { api, ApiError, type SettingsView } from "../api";
 import { Notice, PageIntro, Panel } from "../components/layout";
+import { ProductAvailability } from "../components/ProductControls";
 import { ConfirmButton, IconButton } from "../components/Row";
 import { errorText } from "../errors";
 import { useI18n } from "../i18n";
@@ -13,6 +15,7 @@ import { useData } from "../useData";
 export function Settings() {
   const { t } = useI18n();
   const { data, error, set, reload } = useData(api.settings);
+  const products = useData(api.productsConfig);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   /** Saves one panel; the server answers with the settings as they now stand. */
@@ -44,6 +47,8 @@ export function Settings() {
             <SyncLimit settings={data} save={save} />
             <InitialHistory settings={data} save={save} />
           </div>
+          {products.error && <Notice tone="error">{errorText(t, products.error)}</Notice>}
+          {products.data && <ProductAvailability config={products.data} onSaved={products.set} />}
           <AllProfiles settings={data} onDeleted={() => void reload()} onError={(text) => setNotice({ tone: "error", text })} />
         </div>
       )}

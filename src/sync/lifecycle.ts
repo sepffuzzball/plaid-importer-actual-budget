@@ -215,6 +215,7 @@ export async function processRemovals(
   removals: PendingRemoval[],
   importedIdMap: Map<string, ImportedIdEntry>,
   log: RunLogger,
+  beforeMutation?: () => Promise<void> | void,
 ): Promise<void> {
   for (const r of removals) {
     const match = importedIdMap.get(r.plaidTransactionId);
@@ -230,6 +231,10 @@ export async function processRemovals(
       continue;
     }
 
+    // Gate BEFORE the mutation: if the product policy was turned off mid-drain,
+    // this throws (a ProductsDisabled-style error) and aborts this item's plan
+    // without advancing its watermark (stable IDs permit a later resume).
+    if (beforeMutation !== undefined) await beforeMutation();
     try {
       // `deleteTransaction` cascades for split parents per Actual's reconcile logic;
       // if a future Actual version changes that, the throw lands in this catch and
@@ -263,6 +268,7 @@ export async function processPromotions(
   promotions: PendingPromotion[],
   importedIdMap: Map<string, ImportedIdEntry>,
   log: RunLogger,
+  beforeMutation?: () => Promise<void> | void,
 ): Promise<PromotionOutcomes> {
   const updated: PendingPromotion[] = [];
   const fellThrough: PendingPromotion[] = [];
@@ -284,6 +290,9 @@ export async function processPromotions(
       continue;
     }
 
+    // Gate BEFORE the mutation so a mid-drain disable is never swallowed by the
+    // inner catch: the throw propagates and aborts this item's plan.
+    if (beforeMutation !== undefined) await beforeMutation();
     try {
       // Per design.md: payee/payee_name are intentionally omitted. payee_name is
       // rejected by the underlying schema (it's import-only), and skipping payee

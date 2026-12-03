@@ -1,8 +1,9 @@
 import type { Transaction } from "plaid";
 
-import { connectionForProfile, withActual } from "../actual/client.js";
+import { connectionForProfile, withActual, type ActualApi } from "../actual/client.js";
 import { importBatch } from "../actual/import.js";
 import { decrypt, encrypt } from "../crypto/tokens.js";
+import { db } from "../db/client.js";
 import {
   plaidAccounts,
   plaidItems,
@@ -18,6 +19,10 @@ import {
 } from "../db/queries.js";
 import { classifyPlaidError, syncItem, type ItemDelta } from "../plaid/sync.js";
 import {
+  itemProductPolicies,
+  productActionAttempts,
+} from "../products/store.js";
+import {
   bucketDelta,
   buildImportedIdMap,
   processPromotions,
@@ -28,6 +33,26 @@ import {
   type RunLogger,
 } from "./lifecycle.js";
 
+/** Thrown by a sync gatehook when an item's product policy turns off
+ *  transactions mid-pull, so the remaining pages are abandoned (fail-closed). */
+export class TransactionsSyncDisabledError extends Error {
+  constructor() {
+    super("transactions disabled");
+    this.name = "TransactionsSyncDisabledError";
+  }
+}
+
+/** Thrown when the transactions_sync lease is no longer `running` (it expired
+ *  and was reconciled to `unconfirmed`, or was finalized by another writer), so
+ *  the in-flight pull must not advance cursor/journal. Records an
+ *  `unconfirmed_action` skip and leaves the uncertain lease untouched. */
+class TransactionsSyncLeaseLostError extends Error {
+  constructor() {
+    super("transactions sync lease lost");
+    this.name = "TransactionsSyncLeaseLostError";
+  }
+}
+
 export type Scope = "all" | "selected";
 export type TriggeredBy = "manual" | "scheduled";
 
@@ -37,12 +62,35 @@ export type RunSyncArgs = {
   ownerUserId: number;
   plaidAccountIds?: string[];
   logger?: RunLogger;
+  /** Injected Actual API for tests. When omitted, the real isolated SDK worker
+   *  path is used; when supplied, it is threaded to `withActual` so a test can
+   *  drive the call sequence without spawning worker threads. */
+  actualApi?: ActualApi | undefined;
 };
 
 export type RunSyncResult = {
   runId: number;
   status: "success" | "failure";
   totalImported: number;
+  /**
+   * Items that sat out this run. Legacy consumers that never read this field
+   * are unaffected; new callers use it to report why a connection was skipped
+   * (product_disabled / busy / rate_limited / unconfirmed_action) instead of
+   * silently omitting it.
+   */
+  skippedItems: SkippedSyncItem[];
+};
+
+/** Why an item was deliberately skipped this run. */
+export type SkippedSyncItem = {
+  itemId: string;
+  reason:
+    | "product_disabled"
+    | "busy"
+    | "rate_limited"
+    | "unconfirmed_action";
+  /** Seconds until a retry is likely to succeed (rate limits only). */
+  retryAfter?: number;
 };
 
 const NOOP_LOGGER: RunLogger = { warn: () => {}, info: () => {} };
@@ -65,6 +113,16 @@ export function pulledItemsNeedingMarker(
     out.push(itemId);
   }
   return out;
+}
+
+/** Map an action-reservation failure code to the canonical skip reason. */
+function reserveSkipReason(
+  code: string,
+): SkippedSyncItem["reason"] {
+  if (code === "unconfirmed_action") return "unconfirmed_action";
+  if (code === "rate_limited") return "rate_limited";
+  // `busy` and any unexpected code: the item is simply blocked this run.
+  return "busy";
 }
 
 // Run-level lock so a scheduled run won't overlap a manual one (and vice versa).
@@ -94,6 +152,9 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
   });
 
   // ---- Resolve owned target accounts and their items ----
+  // Requested accounts are collected regardless of product policy; the engine
+  // decides below whether each connection can be pulled. Disabled connections
+  // are reported as skipped, never silently dropped.
   const ownedAccounts = plaidAccounts.listByOwner(args.ownerUserId);
   const requested = new Set(args.plaidAccountIds ?? []);
   const targetAccountIds = new Set(
@@ -105,7 +166,7 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
 
   if (targetAccountIds.size === 0) {
     syncRuns.finish({ id: runId, status: "success", totalImported: 0 });
-    return { runId, status: "success", totalImported: 0 };
+    return { runId, status: "success", totalImported: 0, skippedItems: [] };
   }
 
   const accountById = new Map(ownedAccounts.map((a) => [a.plaid_account_id, a]));
@@ -116,20 +177,124 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
     if (acct && itemsById.has(acct.item_id)) targetItemIds.add(acct.item_id);
   }
 
-  // ---- PULL phase: one Plaid pull per item → journal + cursor (atomic) ----
+  if (targetItemIds.size === 0) {
+    syncRuns.finish({ id: runId, status: "success", totalImported: 0 });
+    return { runId, status: "success", totalImported: 0, skippedItems: [] };
+  }
+
+  // ---- PULL phase: one Plaid pull per eligible item → journal + cursor. ----
+  // `pulledItemIds` is the SINGLE eligible set: items successfully pulled AND
+  // still Transactions-enabled at the moment the cursor was written. Anything
+  // skipped (busy / rate_limited / unconfirmed_action / product_disabled at
+  // start or mid-pull) is recorded and excluded from drain/marker/prune so a
+  // disabled connection never drains stale journal or advances watermarks.
   const itemErrors = new Map<string, string>();
+  const skippedItems: SkippedSyncItem[] = [];
+  const skippedItemIds = new Set<string>();
+  const pulledItemIds = new Set<string>();
+
+  const recordSkip = (itemId: string, reason: SkippedSyncItem["reason"], retryAfter?: number) => {
+    if (skippedItemIds.has(itemId)) return;
+    skippedItemIds.add(itemId);
+    // Drop the item from the still-eligible pulled set so later profiles, the
+    // 0-import marker loop, and the prune step all exclude it.
+    pulledItemIds.delete(itemId);
+    skippedItems.push(retryAfter !== undefined ? { itemId, reason, retryAfter } : { itemId, reason });
+  };
+
   for (const itemId of targetItemIds) {
     const item = itemsById.get(itemId);
     if (!item) continue;
+
+    // Fail-closed: an item with Transactions off (global/local/dependency) is
+    // never pulled. This is a legitimate skip, not a silent no-show.
+    if (!itemProductPolicies.transactionsEnabled(itemId)) {
+      recordSkip(itemId, "product_disabled");
+      continue;
+    }
+
+    const reserve = productActionAttempts.reserveAction({
+      itemId,
+      action: "transactions_sync",
+      ownerUserId: args.ownerUserId,
+    });
+    if (!reserve.ok) {
+      recordSkip(
+        itemId,
+        reserveSkipReason(reserve.code),
+        reserve.retryAfter > 0 ? reserve.retryAfter : undefined,
+      );
+      continue;
+    }
+    const attemptId = reserve.attempt.id;
     try {
       const accessToken = decrypt(item.access_token_enc);
-      const delta = await syncItem({ accessToken, cursor: item.cursor });
-      plaidTxnEvents.appendDeltaAndAdvanceCursor({
-        itemId,
-        events: buildJournalEvents(delta),
-        nextCursor: delta.nextCursor,
+      const delta = await syncItem({
+        accessToken,
+        cursor: item.cursor,
+        beforeRequest: () => {
+          if (!itemProductPolicies.transactionsEnabled(itemId)) {
+            throw new TransactionsSyncDisabledError();
+          }
+          // Fail-closed on a lost lease too: if the transactions_sync lease is no
+          // longer `running` (it expired and was reconciled to `unconfirmed`, or
+          // was finalized by another writer), abandon the pull BEFORE the next
+          // page so no further paid Plaid calls are made.
+          if (productActionAttempts.get(attemptId, args.ownerUserId)?.state !== "running") {
+            throw new TransactionsSyncLeaseLostError();
+          }
+        },
       });
+
+      // Commit the cursor + journal, and release the lease, in ONE immediate
+      // transaction. A disable, a lost lease, or a failed finalizer rolls it all
+      // back so state is never half-advanced.
+      const committed = db()
+        .transaction((): boolean => {
+          if (!itemProductPolicies.transactionsEnabled(itemId)) {
+            // Disabled at commit time: release the lease, advance nothing.
+            productActionAttempts.setState(attemptId, args.ownerUserId, "ready");
+            return false;
+          }
+          // Read the CURRENT lease (get() reconciles an expired running -> unconfirmed).
+          if (productActionAttempts.get(attemptId, args.ownerUserId)?.state !== "running") {
+            throw new TransactionsSyncLeaseLostError();
+          }
+          // Release the lease and require it actually transitioned; if another
+          // writer beat us, do not advance cursor/journal for a lease we lost.
+          if (productActionAttempts.setState(attemptId, args.ownerUserId, "ready") !== true) {
+            throw new TransactionsSyncLeaseLostError();
+          }
+          plaidTxnEvents.appendDeltaAndAdvanceCursor({
+            itemId,
+            events: buildJournalEvents(delta),
+            nextCursor: delta.nextCursor,
+          });
+          return true;
+        })
+        .immediate();
+
+      if (!committed) {
+        recordSkip(itemId, "product_disabled");
+        continue;
+      }
+      pulledItemIds.add(itemId);
     } catch (err) {
+      if (err instanceof TransactionsSyncLeaseLostError) {
+        // The lease was lost (expired -> unconfirmed). Record an
+        // `unconfirmed_action` skip, and do NOT touch the lease: it is already
+        // `unconfirmed`, so a `failed` finalizer would wrongly overwrite it.
+        recordSkip(itemId, "unconfirmed_action");
+        continue;
+      }
+      if (err instanceof TransactionsSyncDisabledError) {
+        // Policy turned off mid-pull; no provider failure to record. Release the
+        // attempt as ready and skip this item for the rest of the run.
+        productActionAttempts.setState(attemptId, args.ownerUserId, "ready");
+        recordSkip(itemId, "product_disabled");
+        continue;
+      }
+      productActionAttempts.setState(attemptId, args.ownerUserId, "failed");
       const code = classifyPlaidError(err);
       if (code === "ITEM_LOGIN_REQUIRED") {
         plaidItems.setStatus(itemId, "requires_relink");
@@ -145,8 +310,7 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
   let totalImported = 0;
 
   const profilesById = new Map<number, ProfileRow>();
-  for (const itemId of targetItemIds) {
-    if (itemErrors.has(itemId)) continue;
+  for (const itemId of pulledItemIds) {
     for (const p of profiles.listConnectedToItem(itemId)) {
       if (p.owner_user_id === args.ownerUserId) profilesById.set(p.id, p);
     }
@@ -155,11 +319,13 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
   for (const profile of profilesById.values()) {
     const res = await drainProfile({
       profile,
-      targetItemIds,
+      targetItemIds: pulledItemIds,
       targetAccountIds,
       itemErrors,
       runId,
       log,
+      actualApi: args.actualApi,
+      onSkip: (itemId) => recordSkip(itemId, "product_disabled"),
     });
     totalImported += res.imported;
     if (res.anyFailure) anyFailure = true;
@@ -182,6 +348,16 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
     }
   }
 
+  // An item disabled between its committed pull and this point (e.g. a later
+  // provider response, or no profile was connected to it) is still sitting in
+  // `pulledItemIds`. Record the skip and drop it BEFORE the 0-import marker loop
+  // so a disabled connection never gets a false success 0-row or is pruned.
+  for (const itemId of pulledItemIds) {
+    if (!itemProductPolicies.transactionsEnabled(itemId)) {
+      recordSkip(itemId, "product_disabled");
+    }
+  }
+
   // ---- Count every pull: a successful Plaid pull is the billable event, but
   // drain only records results when a profile delivers transactions. Ensure each
   // pulled connection has at least one result row so the rate limiter (which
@@ -190,7 +366,7 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
     syncAccountResults.importedByItemForRun(runId).map((r) => r.item_id),
   );
   const erroredItemIds = new Set(itemErrors.keys());
-  for (const itemId of pulledItemsNeedingMarker(targetItemIds, erroredItemIds, itemsWithResults)) {
+  for (const itemId of pulledItemsNeedingMarker(pulledItemIds, erroredItemIds, itemsWithResults)) {
     const rep = ownedAccounts.find(
       (a) => a.item_id === itemId && targetAccountIds.has(a.plaid_account_id),
     );
@@ -207,8 +383,16 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
   }
 
   // ---- Prune journal: drop events delivered to all connected profiles ----
-  for (const itemId of targetItemIds) {
+  for (const itemId of pulledItemIds) {
     if (itemErrors.has(itemId)) continue;
+    // Recheck before prune: a disabled item's journal must be retained so a later
+    // resume can re-drain it from its un-advanced watermark. Record it as a skip
+    // (defensive: the pre-marker loop usually handles this) rather than silently
+    // dropping it, so the reason is never lost.
+    if (!itemProductPolicies.transactionsEnabled(itemId)) {
+      recordSkip(itemId, "product_disabled");
+      continue;
+    }
     const minDelivered = profileItemDelivery.minDeliveredForItem(itemId);
     if (minDelivered === null) {
       // No connected profiles consume this item — events are unneeded.
@@ -220,7 +404,7 @@ async function runSyncInner(args: RunSyncArgs): Promise<RunSyncResult> {
 
   const status: "success" | "failure" = anyFailure ? "failure" : "success";
   syncRuns.finish({ id: runId, status, totalImported });
-  return { runId, status, totalImported };
+  return { runId, status, totalImported, skippedItems };
 }
 
 type DrainArgs = {
@@ -230,6 +414,12 @@ type DrainArgs = {
   itemErrors: Map<string, string>;
   runId: number;
   log: RunLogger;
+  /** Injected Actual API for tests; threaded to `withActual`. When omitted the
+   *  real isolated-worker SDK path is used. */
+  actualApi?: ActualApi | undefined;
+  /** Called when an item is deliberately skipped (e.g. Transactions disabled)
+   *  so the caller can record the reason and drop it from future work. */
+  onSkip: (itemId: string) => void;
 };
 
 type ItemPlan = {
@@ -240,13 +430,41 @@ type ItemPlan = {
   targetByPlaidAcct: Map<string, { mapping: { pending_visible: number; actual_account_id: string } }>;
 };
 
+/**
+ * Drain a profile one eligible item at a time instead of aggregating every
+ * plan into a single Actual session. Running one item per session means a
+ * mid-drain disable (or mutation abort) affects only that item: the rest of
+ * the profile's items keep draining in their own sessions, and the disabled
+ * item is reported as skipped with its watermark untouched. Each per-bank
+ * session is an acceptable trade-off for this correctness (no extra Plaid
+ * calls are made).
+ */
 async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFailure: boolean }> {
-  const { profile, targetItemIds, targetAccountIds, itemErrors, runId, log } = args;
+  let imported = 0;
+  let anyFailure = false;
+  for (const itemId of args.targetItemIds) {
+    if (args.itemErrors.has(itemId)) continue;
+    if (!itemProductPolicies.transactionsEnabled(itemId)) { args.onSkip(itemId); continue; }
+    const result = await drainSingleItemProfile({ ...args, targetItemIds: new Set([itemId]) });
+    imported += result.imported;
+    anyFailure ||= result.anyFailure;
+  }
+  return { imported, anyFailure };
+}
+
+async function drainSingleItemProfile(args: DrainArgs): Promise<{ imported: number; anyFailure: boolean }> {
+  const { profile, targetItemIds, targetAccountIds, itemErrors, runId, log, actualApi } = args;
 
   // Build this profile's per-item journal slices.
   const plans: ItemPlan[] = [];
   for (const itemId of targetItemIds) {
     if (itemErrors.has(itemId)) continue;
+    // Recheck the flag before building a plan: an item turned off since the pull
+    // must not drain stale journal or advance its watermark this run.
+    if (!itemProductPolicies.transactionsEnabled(itemId)) {
+      args.onSkip(itemId);
+      continue;
+    }
     const mappings = profileAccountMappings
       .listForProfileAndItem(profile.id, itemId)
       .filter((m) => targetAccountIds.has(m.plaid_account_id));
@@ -323,10 +541,21 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
   };
 
   let imported = 0;
+  let mutationAborted = false;
+  // Aborts the whole mutation phase if ANY plan's item is disabled mid-drain, so
+  // a partial disabled plan never advances its watermark. The exception is
+  // deliberately NOT swallowed by the inner mutation helpers.
+  const assertNothingDisabled = () => {
+    for (const plan of plans) {
+      if (!itemProductPolicies.transactionsEnabled(plan.itemId)) {
+        throw new TransactionsSyncDisabledError();
+      }
+    }
+  };
+
   try {
     await withActual(connectionForProfile(profile), async (api) => {
-      const accountIdsNeedingMap = new Set<string>([
-        ...promotionsByActualAccount.keys(),
+      const accountIdsNeedingMap = new Set<string>([        ...promotionsByActualAccount.keys(),
         ...removalsByActualAccount.keys(),
       ]);
       const mapsByActualAccount = new Map<string, Map<string, ImportedIdEntry>>();
@@ -354,7 +583,7 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
       const promotionSuccessByPlaidAccount = new Map<string, number>();
       for (const [acctId, promotions] of promotionsByActualAccount) {
         const map = mapsByActualAccount.get(acctId) ?? new Map();
-        const { updated, fellThrough } = await processPromotions(api, runId, acctId, promotions, map, log);
+        const { updated, fellThrough } = await processPromotions(api, runId, acctId, promotions, map, log, assertNothingDisabled);
         for (const u of updated) {
           promotionSuccessByPlaidAccount.set(
             u.plaidAccountId,
@@ -374,7 +603,7 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
           const txns = pulled.get(plaidAccountId) ?? [];
           const promo = promotionSuccessByPlaidAccount.get(plaidAccountId) ?? 0;
           try {
-            const result = await importBatch(api, t.mapping.actual_account_id, txns);
+            const result = await importBatch(api, t.mapping.actual_account_id, txns, assertNothingDisabled);
             const count = result.added.length + promo;
             imported += count;
             const prev = outcomeByAccount.get(plaidAccountId);
@@ -383,7 +612,8 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
               imported: (prev?.imported ?? 0) + count,
               reason: prev?.reason ?? null,
             });
-          } catch {
+          } catch (err) {
+            if (err instanceof TransactionsSyncDisabledError) throw err;
             markFail(plaidAccountId, "actual_import_failed");
           }
         }
@@ -391,17 +621,34 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
 
       for (const [actualAccountId, removals] of removalsByActualAccount) {
         const map = mapsByActualAccount.get(actualAccountId) ?? new Map();
-        await processRemovals(api, runId, actualAccountId, removals, map, log);
+        await processRemovals(api, runId, actualAccountId, removals, map, log, assertNothingDisabled);
       }
-    });
-  } catch {
-    // Budget unreachable / init or download failed — fail the whole profile,
-    // advance no watermarks so it retries from the journal next run.
-    for (const plan of plans) {
-      for (const plaidAccountId of plan.accountIds) {
-        markFail(plaidAccountId, "actual_unreachable");
+    }, actualApi, assertNothingDisabled);
+  } catch (err) {
+    if (err instanceof TransactionsSyncDisabledError) {
+      // A product policy turn-off mid-drain: not a provider failure. The run can
+      // still succeed; any disabled item's watermark is not advanced so a later
+      // resume re-drains its journal (stable IDs keep it idempotent).
+      mutationAborted = true;
+    } else {
+      // Budget unreachable / init or download failed — fail the whole profile,
+      // advance no watermarks so it retries from the journal next run.
+      for (const plan of plans) {
+        for (const plaidAccountId of plan.accountIds) {
+          markFail(plaidAccountId, "actual_unreachable");
+        }
       }
     }
+  }
+
+  // A disable that landed during the mutation phase or the FINAL Actual sync
+  // (the `beforeSync` guard cannot run after it) must not advance this item's
+  // watermark or record a success 0-row. Report it as skipped and return zero so
+  // the wrapper keeps draining other enabled items; Stable IDs make a later
+  // resume idempotent even though the in-flight remote operation is done.
+  if (mutationAborted || plans.some((plan) => !itemProductPolicies.transactionsEnabled(plan.itemId))) {
+    for (const plan of plans) args.onSkip(plan.itemId);
+    return { imported: 0, anyFailure: false };
   }
 
   // Record per (profile, account) results.
@@ -421,8 +668,11 @@ async function drainProfile(args: DrainArgs): Promise<{ imported: number; anyFai
     }
   }
 
-  // Advance watermark only for items that fully succeeded for this profile.
+  // Advance watermark only for items that fully succeeded for this profile. A
+  // mid-drain disable aborts the plan: no watermark advance for the disabled
+  // item (or any plan) so the journal is re-drained next run.
   for (const plan of plans) {
+    if (mutationAborted) continue;
     if (!itemFailed.has(plan.itemId)) {
       profileItemDelivery.setWatermark(profile.id, plan.itemId, plan.maxEventId);
     }

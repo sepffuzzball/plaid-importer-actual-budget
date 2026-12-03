@@ -206,6 +206,57 @@ test("withActual: calls downloadBudget without options when no E2EE password is 
   assert.equal(download[2], undefined);
 });
 
+test("withActual: a throwing beforeSync guard prevents api.sync and still shuts down", async () => {
+  const seen: Array<[string, unknown]> = [];
+  const api = fakeApi({
+    init: async (opts) => {
+      seen.push(["init", opts]);
+    },
+    downloadBudget: async () => {
+      seen.push(["download", undefined]);
+    },
+    sync: async () => {
+      seen.push(["sync", undefined]);
+    },
+    shutdown: async () => {
+      seen.push(["shutdown", undefined]);
+    },
+  });
+  const conn: ActualConnection = {
+    serverUrl,
+    authMethod: "password",
+    credential: "SENTINEL_PW",
+    budgetId: "sync-guard",
+    encryptionPassword: null,
+    cacheDir: path.join(tmpDir, "c3"),
+  };
+
+  let rejected: Error | undefined;
+  await withActual(
+    conn,
+    async () => "ok",
+    api,
+    () => {
+      throw new Error("transactions disabled");
+    },
+  ).catch((e: unknown) => {
+    rejected = e instanceof Error ? e : new Error(String(e));
+  });
+
+  assert.ok(rejected, "withActual must reject when beforeSync throws");
+  assert.match(rejected!.message, /transactions disabled/);
+  // The terminal sync write must NOT run once the guard has thrown.
+  assert.equal(
+    seen.some(([k]) => k === "sync"),
+    false,
+    "api.sync must not be called when beforeSync throws",
+  );
+  // Teardown must still happen (the finally block always shuts down / wipes).
+  assert.equal(seen.some(([k]) => k === "shutdown"), true, "api.shutdown must still run");
+  assert.ok(seen.some(([k]) => k === "init"));
+  assert.ok(seen.some(([k]) => k === "download"));
+});
+
 test("listBudgets: verbose:false keeps a failing password login from echoing the credential", async () => {
   const SENTINEL = "SENTINEL_PW_9c8d7e";
   const captured: string[] = [];
